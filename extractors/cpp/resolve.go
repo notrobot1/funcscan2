@@ -368,3 +368,104 @@ func resolveMemberCalls(c *base.Corpus) {
 	}
 	c.Edges = append(c.Edges, newEdges...)
 }
+
+// resolveChainedCalls resolves one-hop chained C++ receiver calls using `_ret`.
+func resolveChainedCalls(c *base.Corpus) {
+	nodeByID := make(map[string]*base.Node, len(c.Nodes))
+	for _, n := range c.Nodes {
+		nodeByID[n.ID] = n
+	}
+	retOf := map[string]string{}
+	for _, n := range c.Nodes {
+		if ret, ok := n.Metadata["_ret"].(string); ok && ret != "" {
+			retOf[n.ID] = ret
+		}
+	}
+	if len(retOf) == 0 {
+		return
+	}
+	callerTargets := map[string][]string{}
+	for _, e := range c.Edges {
+		if e.Relation == "calls" {
+			callerTargets[e.Source] = append(callerTargets[e.Source], e.Target)
+		}
+	}
+	classLabel2 := map[string]string{}
+	for _, n := range c.Nodes {
+		if n.CallableClass {
+			classLabel2[n.ID] = n.Label
+		}
+	}
+	classNIDsByLabel2 := map[string][]string{}
+	for nid, lbl := range classLabel2 {
+		classNIDsByLabel2[lbl] = append(classNIDsByLabel2[lbl], nid)
+	}
+	ownerOf2 := map[string]string{}
+	for _, e := range c.Edges {
+		if e.Relation == "method" {
+			ownerOf2[e.Target] = e.Source
+		}
+	}
+	type mkey2 struct{ owner, label string }
+	methodIdx2 := map[mkey2][]string{}
+	for _, n := range c.Nodes {
+		if !n.Callable || n.CallableClass {
+			continue
+		}
+		owner := ownerOf2[n.ID]
+		if owner == "" {
+			continue
+		}
+		k := mkey2{owner, n.Label}
+		methodIdx2[k] = append(methodIdx2[k], n.ID)
+	}
+	inheritsBases2 := map[string][]string{}
+	for _, e := range c.Edges {
+		if e.Relation == "inherits" {
+			inheritsBases2[e.Source] = append(inheritsBases2[e.Source], e.Target)
+		}
+	}
+	var lookup2 func(string, string, int) string
+	lookup2 = func(typeNID, callee string, depth int) string {
+		if depth > 8 { return "" }
+		if hits := methodIdx2[mkey2{typeNID, callee}]; len(hits) == 1 { return hits[0] }
+		for _, p := range inheritsBases2[typeNID] {
+			if m := lookup2(p, callee, depth+1); m != "" { return m }
+		}
+		return ""
+	}
+	existing2 := map[[2]string]struct{}{}
+	for _, e := range c.Edges {
+		if e.Relation == "calls" {
+			existing2[[2]string{e.Source, e.Target}] = struct{}{}
+		}
+	}
+	var newEdges []*base.Edge
+	for _, rc := range c.RawCalls {
+		if rc.Language != "cpp" || !rc.IsMemberCall || string(rc.ReceiverType) != "" {
+			continue
+		}
+		for _, prevTarget := range callerTargets[rc.CallerNID] {
+			retType := retOf[prevTarget]
+			if retType == "" { continue }
+			if idx := strings.IndexByte(retType, '<'); idx >= 0 { retType = retType[:idx] }
+			retType = strings.TrimPrefix(retType, "std::")
+			classNIDs := classNIDsByLabel2[retType]
+			if len(classNIDs) != 1 { continue }
+			mNID := lookup2(classNIDs[0], rc.Callee, 0)
+			if mNID == "" { continue }
+			key := [2]string{rc.CallerNID, mNID}
+			if _, ok := existing2[key]; ok { break }
+			existing2[key] = struct{}{}
+			newEdges = append(newEdges, &base.Edge{
+				Source: rc.CallerNID, Target: mNID,
+				Relation: "calls", Context: "call",
+				Confidence: "INFERRED", ConfidenceScore: 0.75,
+				SourceFile: rc.SourceFile, SourceLocation: rc.SourceLocation,
+				Weight: 1.0,
+			})
+			break
+		}
+	}
+	c.Edges = append(c.Edges, newEdges...)
+}

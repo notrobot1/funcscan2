@@ -37,7 +37,8 @@ type cppExtractor struct {
 	// outOfLine stores functions declared outside any class body with a
 	// qualified name (e.g. `void MyClass::method()`).
 	// format: qualifiedName → nodeID
-	outOfLine map[string]string
+	outOfLine      map[string]string
+	isHeaderGuard  bool // true when the file IS a header guard wrapper
 }
 
 // ExtractCPP extracts classes, functions, namespaces, and includes from a C++ file.
@@ -48,16 +49,32 @@ func ExtractCPP(path string) (*base.FileResult, error) {
 		return nil, err
 	}
 
+	// Apply source normalizations before parsing (byte-length preserving).
+	// 1. C++/CLI: ref class, gcnew, ^, % → standard C++
+	// 2. Export macros: class DLL_EXPORT Foo → class Foo
+	// 3. Conditional directives: blank #if/#else/#endif lines (keep all branch content)
+	parseSource := source
+	if norm := normalizeCLI(parseSource); norm != nil {
+		parseSource = norm
+	}
+	parseSource = normalizeExportMacros(parseSource)
+	if hasCppConditionals(parseSource) {
+		parseSource = blankConditionalDirectives(parseSource)
+	}
+
 	parser := sitter.NewParser()
 	defer parser.Close()
 	if err := parser.SetLanguage(sitter.NewLanguage(tscpp.Language())); err != nil {
 		return nil, fmt.Errorf("load tree-sitter-cpp: %w", err)
 	}
-	tree := parser.Parse(source, nil)
+	tree := parser.Parse(parseSource, nil)
 	if tree == nil {
 		return nil, fmt.Errorf("parse %s: tree-sitter returned nil", path)
 	}
 	defer tree.Close()
+
+	// Detect header guard for include stamping.
+	fileIsHeaderGuard := isCPPHeaderExt(path) && isHeaderGuard(source)
 
 	stem := base.FileStem(path)
 	x := &cppExtractor{
@@ -71,6 +88,7 @@ func ExtractCPP(path string) (*base.FileResult, error) {
 		localTypes:        map[string]string{},
 		fieldTypes:        map[string]map[string]string{},
 		outOfLine:         map[string]string{},
+		isHeaderGuard:     fileIsHeaderGuard,
 	}
 	x.fileNID = base.MakeID(path)
 	x.addNode(x.fileNID, filepath.Base(path), 1)
@@ -105,6 +123,11 @@ func ExtractCPP(path string) (*base.FileResult, error) {
 	if len(x.fieldTypes) > 0 {
 		x.nodes[0].GoFields = x.fieldTypes
 	}
+
+	// Augment with string-named test cases (doctest/Catch2 TEST_CASE("name")).
+	testNodes, testEdges := augmentStringTests(source, path, stem, x.fileNID)
+	x.nodes = append(x.nodes, testNodes...)
+	x.edges = append(x.edges, testEdges...)
 
 	rawCalls := x.rawCalls
 	if rawCalls == nil {
@@ -186,10 +209,15 @@ func (x *cppExtractor) walkDecl(node *sitter.Node, parentNID string) {
 			}
 		}
 	case "template_declaration":
-		// Template class/function: walk inner declaration.
 		for _, c := range namedChildren(node) {
 			x.walkDecl(c, parentNID)
 		}
+	case "alias_declaration":
+		// C++11 `using X = SomeType;` → type alias node.
+		x.walkUsingAlias(node, parentNID)
+	case "using_declaration":
+		// `using Namespace::Name;` — emit import-like edge.
+		x.walkUsingDecl(node, parentNID)
 	}
 }
 
@@ -330,31 +358,37 @@ func (x *cppExtractor) walkBaseClauseList(node *sitter.Node, classNID string) {
 	}
 }
 
-// isMethodDecl reports whether a field_declaration contains a function.
+// isMethodDecl reports whether a field_declaration contains a function declarator.
+// Uses all children (not just named) since function_declarator may be unnamed.
 func (x *cppExtractor) isMethodDecl(node *sitter.Node) bool {
-	for _, c := range namedChildren(node) {
-		if c.Kind() == "function_declarator" {
+	for _, c := range children(node) {
+		switch c.Kind() {
+		case "function_declarator":
 			return true
 		}
 	}
 	return false
 }
 
-// walkMethodDecl handles pure virtual / abstract method declarations in class body.
+// walkMethodDecl handles method declarations (not definitions) in class body.
 func (x *cppExtractor) walkMethodDecl(node *sitter.Node, classNID, className string, isAbstract *bool) {
-	for _, c := range namedChildren(node) {
+	for _, c := range children(node) { // all children, not just named
 		if c.Kind() == "function_declarator" {
 			name := x.funcName(c)
 			if name == "" || name == "~"+className {
 				continue
 			}
 			nid := base.MakeID(x.stem, className, name)
+			if _, ok := x.seenIDs[nid]; ok {
+				// Overload: disambiguate by line number
+				nid = base.MakeID(x.stem, className, name, fmt.Sprintf("%d", line(node)))
+			}
 			x.addNode(nid, name, line(node))
 			x.addEdge(classNID, nid, "method", "method", line(node))
 			x.callableNIDs[nid] = struct{}{}
 		}
 	}
-	// Pure virtual?
+	// Pure virtual detection.
 	src := string(x.source[node.StartByte():node.EndByte()])
 	if strings.Contains(src, "= 0") || strings.Contains(src, "=0") {
 		*isAbstract = true
@@ -551,7 +585,7 @@ func (x *cppExtractor) funcName(node *sitter.Node) string {
 		return ""
 	}
 	switch node.Kind() {
-	case "identifier":
+	case "identifier", "field_identifier":
 		return x.text(node)
 	case "destructor_name":
 		return x.text(node) // ~ClassName
@@ -686,6 +720,32 @@ func (x *cppExtractor) walkEnumDecl(node *sitter.Node, parentNID string) {
 	x.addEdge(parentNID, nid, "contains", "", line(node))
 	x.callableClassNIDs[nid] = struct{}{}
 	x.localTypes[name] = nid
+
+	// Emit case_of edges for enum members (mirrors Python _cpp_extra_walk).
+	body := node.ChildByFieldName("body")
+	if body != nil {
+		for _, member := range namedChildren(body) {
+			if member.Kind() == "enumerator" {
+				memberName := ""
+				if nameNode := member.ChildByFieldName("name"); nameNode != nil {
+					memberName = x.text(nameNode)
+				} else {
+					for _, c := range namedChildren(member) {
+						if c.Kind() == "identifier" {
+							memberName = x.text(c)
+							break
+						}
+					}
+				}
+				if memberName == "" {
+					continue
+				}
+				memberNID := base.MakeID(nid, memberName)
+				x.addNode(memberNID, memberName, line(member))
+				x.addEdge(nid, memberNID, "case_of", "", line(member))
+			}
+		}
+	}
 }
 
 func (x *cppExtractor) walkTypedef(node *sitter.Node, parentNID string) {
@@ -713,6 +773,58 @@ func (x *cppExtractor) walkTypedef(node *sitter.Node, parentNID string) {
 	}
 }
 
+// ── Type aliases ─────────────────────────────────────────────────────────────
+
+// walkUsingAlias handles C++11 `using X = SomeType;` alias declarations.
+// Emits a type node for X and a references edge to the aliased type.
+// Mirrors Python's handling in _cpp_alias_names / _cpp_extra_walk.
+func (x *cppExtractor) walkUsingAlias(node *sitter.Node, parentNID string) {
+	// alias_declaration: "using" identifier "=" type
+	var aliasName string
+	var aliasedType string
+	for _, c := range namedChildren(node) {
+		switch c.Kind() {
+		case "identifier", "type_identifier":
+			if aliasName == "" {
+				aliasName = x.text(c)
+			}
+		case "type_descriptor":
+			// type_descriptor: type_qualifier? type type_qualifier? abstract_declarator?
+			aliasedType = x.declTypeName(c)
+		}
+	}
+	if aliasName == "" || x.localTypes[aliasName] != "" {
+		return
+	}
+	nid := base.MakeID(x.stem, x.currentNS(), aliasName)
+	if _, ok := x.seenIDs[nid]; ok {
+		return
+	}
+	x.addNode(nid, aliasName, line(node))
+	x.addEdge(parentNID, nid, "contains", "", line(node))
+	x.callableClassNIDs[nid] = struct{}{}
+	x.localTypes[aliasName] = nid
+	if aliasedType != "" && !builtinTypes.has(aliasedType) && !cppStdTypes.has(aliasedType) {
+		x.addEdge(nid, x.resolveType(aliasedType), "references", "type", line(node))
+	}
+}
+
+// walkUsingDecl handles `using Namespace::Name;` declarations.
+// Emits an imports edge so the resolver knows Name is in scope.
+func (x *cppExtractor) walkUsingDecl(node *sitter.Node, parentNID string) {
+	for _, c := range namedChildren(node) {
+		if c.Kind() == "qualified_identifier" {
+			qualName := x.qualifiedName(c)
+			if qualName == "" {
+				continue
+			}
+			simpleName := simpleNameOf(qualName)
+			tgtID := base.MakeID(simpleName)
+			x.addEdge(x.fileNID, tgtID, "imports", "import", line(node))
+		}
+	}
+}
+
 // ── Include handling ──────────────────────────────────────────────────────────
 
 func (x *cppExtractor) walkInclude(node *sitter.Node) {
@@ -724,6 +836,15 @@ func (x *cppExtractor) walkInclude(node *sitter.Node) {
 			name := parts[len(parts)-1]
 			stem := strings.TrimSuffix(name, filepath.Ext(name))
 			if stem != "" {
+				meta := map[string]any{
+					"raw_include":  raw,
+					"include_kind": "angle",
+				}
+				// unconditional: include is not inside a preprocessor conditional
+				// (header guards are whole-file #ifndef and don't count).
+				if x.isHeaderGuard || !hasCppConditionals(x.source) {
+					meta["_cpp_include_proof"] = true
+				}
 				x.edges = append(x.edges, &base.Edge{
 					Source:         x.fileNID,
 					Target:         base.MakeID(stem),
@@ -733,10 +854,7 @@ func (x *cppExtractor) walkInclude(node *sitter.Node) {
 					SourceFile:     x.strPath,
 					SourceLocation: fmt.Sprintf("L%d", line(node)),
 					Weight:         1.0,
-					Metadata: map[string]any{
-						"raw_include":  raw,
-						"include_kind": "angle",
-					},
+					Metadata:       meta,
 				})
 			}
 		case "string_literal":

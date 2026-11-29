@@ -25,9 +25,10 @@ type cExtractor struct {
 	callableNIDs      map[string]struct{}
 	callableClassNIDs map[string]struct{}
 
-	localTypes map[string]string
-	fieldTypes map[string]map[string]string
-	rawCalls   []*base.RawCall
+	localTypes    map[string]string
+	fieldTypes    map[string]map[string]string
+	rawCalls      []*base.RawCall
+	isHeaderGuard bool
 }
 
 // ExtractC extracts functions, structs, typedefs, and includes from a .c/.h file.
@@ -38,16 +39,24 @@ func ExtractC(path string) (*base.FileResult, error) {
 		return nil, err
 	}
 
+	// Blank #if/#else/#endif directive lines so both branches are visible.
+	parseSource := source
+	if hasCConditionals(parseSource) {
+		parseSource = blankConditionalDirectives(parseSource)
+	}
+
 	parser := sitter.NewParser()
 	defer parser.Close()
 	if err := parser.SetLanguage(sitter.NewLanguage(tsc.Language())); err != nil {
 		return nil, fmt.Errorf("load tree-sitter-c: %w", err)
 	}
-	tree := parser.Parse(source, nil)
+	tree := parser.Parse(parseSource, nil)
 	if tree == nil {
 		return nil, fmt.Errorf("parse %s: tree-sitter returned nil", path)
 	}
 	defer tree.Close()
+
+	fileIsHeaderGuard := isCHeaderExt(path) && isHeaderGuard(source)
 
 	stem := base.FileStem(path)
 	x := &cExtractor{
@@ -59,6 +68,7 @@ func ExtractC(path string) (*base.FileResult, error) {
 		callableClassNIDs: map[string]struct{}{},
 		localTypes:        map[string]string{},
 		fieldTypes:        map[string]map[string]string{},
+		isHeaderGuard:     fileIsHeaderGuard,
 	}
 	x.fileNID = base.MakeID(path)
 	x.addNode(x.fileNID, filepath.Base(path), 1)

@@ -96,10 +96,24 @@ result, err := extractors.Extract(files, extractors.Options{Root: "path/to/repo"
 
 **Соответствие Python:** `extract_cpp`, `_CPP_CONFIG`, `_resolve_cpp_member_calls`, `_attach_cpp_out_of_line_methods`, `_resolve_c_include_edges`.
 
+**Нормализация исходника перед парсингом (byte-length preserving):**
+- `normalizeCLI` — C++/CLI (`ref class`, `gcnew`, `^`, `%`) → стандартный C++ (порт Python `_normalize_cpp_cli`)
+- `normalizeExportMacros` — бланкует ALL_CAPS export macros (`class DLL_EXPORT Foo`) (порт Python `_normalize_cpp_export_macros`)
+- `blankConditionalDirectives` — бланкует `#if`/`#elif`/`#else`/`#endif` директивы, сохраняя все ветки видимыми (упрощённый порт Python `_recover_cpp_conditional_initializers`)
+
+**Дополнительные узлы:**
+- `augmentStringTests` — `TEST_CASE("name")` / `SCENARIO("name")` doctest/Catch2 (порт Python `_augment_cpp_string_tests`)
+- Enumerators: `enum class Color { Red, Green, Blue }` → `case_of` рёбра
+- `using X = Y` type aliases → отдельные type узлы
+- Header guard detection + `_cpp_include_proof` stamping
+
+**Кросс-файловые проходы:**
+- `resolveChainedCalls` — multi-hop receiver через `_ret` metadata
+
 **Известные ограничения:**
-- Нет обработки C++ preprocessor conditional blocks (#if/#ifdef внутри class body)
 - Нет шаблонных специализаций (`template<> class Foo<int>`)
 - Нет разрешения `std::` стандартных типов (намеренно — не в корпусе)
+- `blankConditionalDirectives` создаёт дубликаты когда обе ветки объявляют одинаковые методы (pipeline dedup устраняет)
 
 ---
 

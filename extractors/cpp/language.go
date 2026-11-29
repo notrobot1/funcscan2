@@ -12,6 +12,7 @@ func Language() base.Language {
 			{Name: "cpp_include_edges", Run: resolveIncludeEdges},
 			{Name: "cpp_attach_outofline", Run: attachOutOfLineMethods},
 			{Name: "cpp_member_calls", Run: resolveMemberCalls},
+			{Name: "cpp_chained_calls", Run: resolveChainedCalls},
 		},
 	}
 }
