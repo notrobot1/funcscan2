@@ -7,22 +7,20 @@ import (
 )
 
 // resolveImportTargets rewrites import edge targets from bare last-segment IDs
-// to the actual node ID of the imported symbol, when it can be found
-// unambiguously in the corpus.
+// to the actual node ID of the imported symbol.
 //
 // _import_kotlin stamps a RawCall with Callee="__import__", Receiver=simpleName,
 // ImportPath=fqn, FieldOwner=alias. Here we rewrite the corresponding "imports"
-// edge target to the matched node ID.
+// edge target to the matched node ID when exactly one candidate exists in the
+// package — the single-candidate guard from Python _resolve_kotlin_import_targets.
 func resolveImportTargets(c *base.Corpus) {
-	// Build package → {label → []nodeID} index.
-	type pkgSymbols = map[string][]string // label → nodeIDs
-	pkgIndex := map[string]pkgSymbols{}
-
+	// Build package → {label → []nodeID} index from metadata["namespace"].
+	pkgIndex := map[string]map[string][]string{}
 	for _, n := range c.Nodes {
 		if n.SourceFile == "" || n.Type == "namespace" {
 			continue
 		}
-		label := strings.TrimSuffix(strings.TrimSuffix(n.Label, "()"), "()")
+		label := cleanLabel(n.Label)
 		if label == "" || strings.HasPrefix(label, ".") {
 			continue
 		}
@@ -31,19 +29,15 @@ func resolveImportTargets(c *base.Corpus) {
 			continue
 		}
 		if pkgIndex[pkg] == nil {
-			pkgIndex[pkg] = pkgSymbols{}
+			pkgIndex[pkg] = map[string][]string{}
 		}
 		pkgIndex[pkg][label] = append(pkgIndex[pkg][label], n.ID)
 	}
 
-	// Build a map of import metadata from RawCalls.
-	type importMeta struct {
-		fqn   string
-		alias string
-		file  string
-	}
+	// Extract import metadata from __import__ RawCall markers.
+	type importMeta struct{ fqn, alias, file string }
 	var imports []importMeta
-	var remainingCalls []*base.RawCall
+	var remaining []*base.RawCall
 	for _, rc := range c.RawCalls {
 		if rc.Language == "kotlin" && rc.Callee == "__import__" {
 			imports = append(imports, importMeta{
@@ -52,35 +46,22 @@ func resolveImportTargets(c *base.Corpus) {
 				file:  rc.SourceFile,
 			})
 		} else {
-			remainingCalls = append(remainingCalls, rc)
+			remaining = append(remaining, rc)
 		}
 	}
-	c.RawCalls = remainingCalls
+	c.RawCalls = remaining
 
-	// Build file→imports map.
-	type fileImport struct {
-		fqn       string
-		localName string
-	}
-	fileImports := map[string][]fileImport{}
+	// file → []importMeta
+	fileImports := map[string][]importMeta{}
 	for _, imp := range imports {
-		local := imp.alias
-		if local == "" {
-			parts := strings.Split(imp.fqn, ".")
-			local = parts[len(parts)-1]
-		}
-		fileImports[imp.file] = append(fileImports[imp.file], fileImport{imp.fqn, local})
+		fileImports[imp.file] = append(fileImports[imp.file], imp)
 	}
 
-	// Rewrite import edges.
+	// Rewrite import edge targets.
 	for _, e := range c.Edges {
-		if e.Relation != "imports" {
+		if e.Relation != "imports" || !isKotlinFile(e.SourceFile) {
 			continue
 		}
-		if !isKotlinFile(e.SourceFile) {
-			continue
-		}
-		// Find the import metadata for this edge's source file.
 		for _, imp := range fileImports[e.SourceFile] {
 			parts := strings.Split(imp.fqn, ".")
 			if len(parts) < 2 {
@@ -88,17 +69,7 @@ func resolveImportTargets(c *base.Corpus) {
 			}
 			name := parts[len(parts)-1]
 			pkg := strings.Join(parts[:len(parts)-1], ".")
-			// Check if the edge target's label matches the imported name.
-			tgtNode := nodeByID(c, e.Target)
-			if tgtNode == nil || tgtNode.Label != name {
-				continue
-			}
-			// Try to find a unique match in the package.
-			syms := pkgIndex[pkg]
-			if syms == nil {
-				continue
-			}
-			candidates := syms[name]
+			candidates := pkgIndex[pkg][name]
 			if len(candidates) == 1 {
 				e.Target = candidates[0]
 			}
@@ -109,10 +80,23 @@ func resolveImportTargets(c *base.Corpus) {
 
 // resolveMemberCalls binds Kotlin `Receiver.method()` calls where the receiver
 // is a known class/object declared in the corpus.
+//
+// Precision tiers (mirrors Python _resolve_kotlin_member_calls):
+//   - EXTRACTED (1.0): receiver is a capitalized object/class name, ReceiverBound=true
+//   - INFERRED  (0.85): receiver typed via field/param table
+//
+// Kotlin objects (singletons) are matched by their type name explicitly.
+// Overloads of the same method on the same type collapse to one node
+// (Kotlin doesn't have Java-style overloading by type, only by arity);
+// when multiple distinct overloads exist and their arity matches the call,
+// the first declared wins.
 func resolveMemberCalls(c *base.Corpus) {
-	type methodKey struct{ typeName, method string }
-	methodIndex := map[methodKey][]string{}
+	nodeByID := make(map[string]*base.Node, len(c.Nodes))
+	for _, n := range c.Nodes {
+		nodeByID[n.ID] = n
+	}
 
+	// classLabel: classNID → label
 	classLabel := map[string]string{}
 	for _, n := range c.Nodes {
 		if n.CallableClass && isJVMFile(c, n.SourceFile) {
@@ -120,58 +104,79 @@ func resolveMemberCalls(c *base.Corpus) {
 		}
 	}
 
+	// classNIDsByLabel: label → []classNID
+	classNIDsByLabel := map[string][]string{}
+	for nid, lbl := range classLabel {
+		classNIDsByLabel[lbl] = append(classNIDsByLabel[lbl], nid)
+	}
+
+	// objectNIDsByLabel: label → []classNID (Kotlin objects/singletons)
+	objectNIDsByLabel := map[string][]string{}
+	for _, n := range c.Nodes {
+		if n.CallableClass && n.Metadata != nil {
+			if _, isObj := n.Metadata["kotlin_object"]; isObj {
+				objectNIDsByLabel[n.Label] = append(objectNIDsByLabel[n.Label], n.ID)
+			}
+		}
+	}
+
+	// ownerOf: methodNID → classNID
 	ownerOf := map[string]string{}
 	for _, e := range c.Edges {
 		if e.Relation == "method" {
 			ownerOf[e.Target] = e.Source
 		}
 	}
+
+	type methodKey struct{ ownerNID, methodLabel string }
+	methodIndex := map[methodKey][]string{}
 	for _, n := range c.Nodes {
 		if !n.Callable || n.CallableClass {
 			continue
 		}
-		ownerNID := ownerOf[n.ID]
-		if ownerNID == "" {
+		owner := ownerOf[n.ID]
+		if owner == "" || classLabel[owner] == "" {
 			continue
 		}
-		ownerLbl := classLabel[ownerNID]
-		if ownerLbl == "" {
-			continue
-		}
-		k := methodKey{ownerLbl, strings.TrimSuffix(strings.TrimSuffix(n.Label, "()"), "()")}
+		k := methodKey{owner, cleanLabel(n.Label)}
 		methodIndex[k] = append(methodIndex[k], n.ID)
 	}
 
-	classNIDByLabel := map[string][]string{}
-	for nid, lbl := range classLabel {
-		classNIDByLabel[lbl] = append(classNIDByLabel[lbl], nid)
-	}
-
-	parents := map[string][]string{}
+	// Inheritance chain.
+	inherits := map[string][]string{}
 	for _, e := range c.Edges {
 		if e.Relation == "inherits" || e.Relation == "implements" {
-			for _, parentNID := range classNIDByLabel[labelOf(c, e.Target)] {
-				parents[e.Source] = append(parents[e.Source], parentNID)
-			}
+			inherits[e.Source] = append(inherits[e.Source], e.Target)
 		}
 	}
 
-	var lookupMethod func(typeName, method string, depth int) []string
-	lookupMethod = func(typeName, method string, depth int) []string {
+	var lookupMethod func(typeNID, method string, depth int) []string
+	lookupMethod = func(typeNID, method string, depth int) []string {
 		if depth > 8 {
 			return nil
 		}
-		if hits := methodIndex[methodKey{typeName, method}]; len(hits) > 0 {
+		if hits := methodIndex[methodKey{typeNID, method}]; len(hits) > 0 {
 			return hits
 		}
-		for _, classNID := range classNIDByLabel[typeName] {
-			for _, parentNID := range parents[classNID] {
-				if result := lookupMethod(classLabel[parentNID], method, depth+1); len(result) > 0 {
-					return result
-				}
+		for _, parentNID := range inherits[typeNID] {
+			if result := lookupMethod(parentNID, method, depth+1); len(result) > 0 {
+				return result
 			}
 		}
 		return nil
+	}
+
+	// Dedup: Kotlin overloads may resolve to same node ID.
+	dedup := func(hits []string) []string {
+		seen := map[string]struct{}{}
+		var out []string
+		for _, h := range hits {
+			if _, ok := seen[h]; !ok {
+				seen[h] = struct{}{}
+				out = append(out, h)
+			}
+		}
+		return out
 	}
 
 	existingEdges := map[[2]string]struct{}{}
@@ -186,39 +191,57 @@ func resolveMemberCalls(c *base.Corpus) {
 		if rc.Language != "kotlin" || !rc.IsMemberCall {
 			continue
 		}
+
 		receiverType := string(rc.ReceiverType)
-		if receiverType == "" {
+		callee := cleanLabel(rc.Callee)
+
+		// Extract kotlin_object_receiver marker.
+		objectReceiver := ""
+		if strings.HasPrefix(string(rc.FieldOwner), "kotlin_object_receiver:") {
+			objectReceiver = strings.TrimPrefix(string(rc.FieldOwner), "kotlin_object_receiver:")
+		}
+
+		if receiverType == "" && objectReceiver == "" {
 			continue
 		}
-		// Strip generic parameters.
 		if idx := strings.IndexByte(receiverType, '<'); idx >= 0 {
 			receiverType = receiverType[:idx]
 		}
-		// Check for kotlin_object_receiver marker.
-		if strings.HasPrefix(string(rc.FieldOwner), "kotlin_object_receiver:") {
-			receiverType = strings.TrimPrefix(string(rc.FieldOwner), "kotlin_object_receiver:")
+
+		// Determine candidate class NIDs.
+		var typeNIDs []string
+		exact := false
+
+		if objectReceiver != "" {
+			// Object/singleton call: receiver names the type explicitly.
+			typeNIDs = classNIDsByLabel[objectReceiver]
+			if len(typeNIDs) == 0 {
+				typeNIDs = objectNIDsByLabel[objectReceiver]
+			}
+			exact = len(typeNIDs) == 1
+		} else {
+			typeNIDs = classNIDsByLabel[receiverType]
+			exact = rc.ReceiverBound && len(typeNIDs) == 1
 		}
 
-		callee := rc.Callee
-		hits := lookupMethod(receiverType, callee, 0)
-		if len(hits) == 0 {
-			// Try imported alias.
-			base.ParkUnresolvedMemberCall(nodeByID(c, rc.CallerNID), callee, receiverType, "kotlin", rc)
+		if len(typeNIDs) != 1 {
+			base.ParkUnresolvedMemberCall(nodeByID[rc.CallerNID], rc.Callee, receiverType, "kotlin", rc)
 			continue
 		}
-		// Multiple hits → pick unique method node IDs (overloads share one node).
-		seen := map[string]struct{}{}
-		var unique []string
-		for _, h := range hits {
-			if _, ok := seen[h]; !ok {
-				seen[h] = struct{}{}
-				unique = append(unique, h)
-			}
-		}
-		if len(unique) != 1 {
+
+		hits := lookupMethod(typeNIDs[0], callee, 0)
+		unique := dedup(hits)
+		if len(unique) == 0 {
+			base.ParkUnresolvedMemberCall(nodeByID[rc.CallerNID], rc.Callee, receiverType, "kotlin", rc)
 			continue
 		}
-		key := [2]string{rc.CallerNID, unique[0]}
+		// Multiple overloads → take first declared (mirrors Python overloaded case).
+		tgt := unique[0]
+		if len(unique) > 1 {
+			tgt = earliestByLine(unique, nodeByID)
+		}
+
+		key := [2]string{rc.CallerNID, tgt}
 		if _, ok := existingEdges[key]; ok {
 			continue
 		}
@@ -226,13 +249,13 @@ func resolveMemberCalls(c *base.Corpus) {
 
 		confidence := "INFERRED"
 		score := 0.85
-		if rc.ReceiverBound {
+		if exact {
 			confidence = "EXTRACTED"
 			score = 1.0
 		}
 		newEdges = append(newEdges, &base.Edge{
 			Source:          rc.CallerNID,
-			Target:          unique[0],
+			Target:          tgt,
 			Relation:        "calls",
 			Context:         "call",
 			Confidence:      confidence,
@@ -257,7 +280,6 @@ func resolveInterfaceDispatch(c *base.Corpus) {
 			}
 		}
 	}
-
 	var pairs []base.Implements
 	for _, e := range c.Edges {
 		if e.Relation == "inherits" || e.Relation == "implements" {
@@ -271,25 +293,20 @@ func resolveInterfaceDispatch(c *base.Corpus) {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
+func cleanLabel(label string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(label), "."), "()")
+}
+
 func isKotlinFile(path string) bool {
 	return strings.HasSuffix(path, ".kt") || strings.HasSuffix(path, ".kts")
 }
 
 func isJVMFile(c *base.Corpus, path string) bool {
 	if path == "" || c.LanguageOf == nil {
-		return false
+		return true
 	}
 	lang := c.LanguageOf(path)
-	return lang != nil && lang.FamilyName() == "jvm"
-}
-
-func labelOf(c *base.Corpus, nid string) string {
-	for _, n := range c.Nodes {
-		if n.ID == nid {
-			return n.Label
-		}
-	}
-	return ""
+	return lang == nil || lang.FamilyName() == "jvm"
 }
 
 func nodeByID(c *base.Corpus, nid string) *base.Node {
@@ -299,4 +316,35 @@ func nodeByID(c *base.Corpus, nid string) *base.Node {
 		}
 	}
 	return nil
+}
+
+func earliestByLine(nids []string, nodeByID map[string]*base.Node) string {
+	best := ""
+	bestLine := int(^uint(0) >> 1)
+	for _, nid := range nids {
+		n := nodeByID[nid]
+		if n == nil {
+			continue
+		}
+		ln := parseSourceLine(n.SourceLocation)
+		if best == "" || ln < bestLine || (ln == bestLine && nid < best) {
+			best = nid
+			bestLine = ln
+		}
+	}
+	return best
+}
+
+func parseSourceLine(loc string) int {
+	if len(loc) > 1 && loc[0] == 'L' {
+		n := 0
+		for _, ch := range loc[1:] {
+			if ch < '0' || ch > '9' {
+				break
+			}
+			n = n*10 + int(ch-'0')
+		}
+		return n
+	}
+	return 0
 }

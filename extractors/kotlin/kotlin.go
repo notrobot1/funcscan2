@@ -139,6 +139,12 @@ func ExtractKotlin(path string) (*base.FileResult, error) {
 			n.Metadata["language"] = "kotlin"
 			n.Metadata["kind"] = "interface"
 		}
+		if _, ok := x.objectNIDs[n.ID]; ok {
+			if n.Metadata == nil {
+				n.Metadata = map[string]any{}
+			}
+			n.Metadata["kotlin_object"] = true
+		}
 		// Stamp package name on each node so the import resolver can group them.
 		if x.pkgName != "" && n.ID != x.fileNID {
 			if n.Metadata == nil {
@@ -168,17 +174,32 @@ func ExtractKotlin(path string) (*base.FileResult, error) {
 func (x *kotlinExtractor) text(n *sitter.Node) string { return readText(n, x.source) }
 
 func (x *kotlinExtractor) addNode(nid, label string, ln int) {
+	x.addNodeWithMeta(nid, label, ln, -1, false)
+}
+
+func (x *kotlinExtractor) addNodeWithMeta(nid, label string, ln, arity int, variadic bool) {
 	if _, ok := x.seenIDs[nid]; ok {
 		return
 	}
 	x.seenIDs[nid] = struct{}{}
-	x.nodes = append(x.nodes, &base.Node{
+	n := &base.Node{
 		ID:             nid,
 		Label:          label,
 		FileType:       "code",
 		SourceFile:     x.strPath,
 		SourceLocation: fmt.Sprintf("L%d", ln),
-	})
+	}
+	if arity >= 0 {
+		meta := map[string]any{"arity": arity}
+		if variadic {
+			meta["variadic"] = true
+			meta["min_arity"] = arity - 1
+		} else {
+			meta["min_arity"] = arity
+		}
+		n.Metadata = meta
+	}
+	x.nodes = append(x.nodes, n)
 }
 
 func (x *kotlinExtractor) addEdge(src, tgt, relation, context string, ln int) {
@@ -505,14 +526,15 @@ func (x *kotlinExtractor) walkFunctionDecl(node *sitter.Node, classNID, classNam
 		qualLabel = methodName // keep bare name as label; NID encodes class
 	}
 
+	paramCount := x.countParams(node)
+	isVariadic := x.hasVariadicParam(node)
+
 	nid := base.MakeID(x.stem, className, methodName)
 	if _, ok := x.seenIDs[nid]; ok {
-		// Disambiguate overloads by parameter count.
-		paramCount := x.countParams(node)
 		nid = base.MakeID(x.stem, className, methodName, fmt.Sprintf("%d", paramCount))
 	}
 
-	x.addNode(nid, qualLabel, line(node))
+	x.addNodeWithMeta(nid, qualLabel, line(node), paramCount, isVariadic)
 	if className != "" {
 		x.addEdge(classNID, nid, "method", "method", line(node))
 	} else {
@@ -558,6 +580,25 @@ func (x *kotlinExtractor) countParams(node *sitter.Node) int {
 		}
 	}
 	return count
+}
+
+func (x *kotlinExtractor) hasVariadicParam(node *sitter.Node) bool {
+	for _, c := range children(node) {
+		if c.Kind() == "function_value_parameters" {
+			for _, p := range namedChildren(c) {
+				if p.Kind() == "parameter" {
+					// vararg parameter has a "vararg" modifier
+					for _, pc := range children(p) {
+						if pc.Kind() == "vararg" || pc.Kind() == "multi_variable_declaration" {
+							return true
+						}
+					}
+				}
+			}
+			break
+		}
+	}
+	return false
 }
 
 func (x *kotlinExtractor) collectParams(node *sitter.Node, table base.TypeTable) {

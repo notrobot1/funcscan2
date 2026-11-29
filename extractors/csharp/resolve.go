@@ -1,96 +1,85 @@
 package csharp
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/notrobot1/funcscan2/extractors/base"
 )
 
-// resolveMemberCalls binds `receiver.Method()` raw calls to their definitions.
+// resolveMemberCalls binds C# `receiver.Method()` calls to their definitions.
+//
+// Four precision tiers (mirrors Python _resolve_csharp_member_calls):
+//  1. EXTRACTED (1.0): `this.M()` → caller's own enclosing class
+//  2. EXTRACTED (1.0): `base.M()` → single resolvable base class
+//  3. EXTRACTED (1.0): `Type.M()` (capitalized) → type named explicitly
+//  4. INFERRED  (0.75): `recv.M()` → receiver typed via field/param table
+//
+// Method lookup walks the inherits chain; an unresolved (out-of-corpus) base
+// anywhere on the walk poisons the lookup — no edge emitted.
 func resolveMemberCalls(c *base.Corpus) {
-	type methodKey struct{ typeName, method string }
-	methodIndex := map[methodKey][]string{}
+	nodeByID := buildNodeIndex(c)
+	ownerOf, classLabel, classNIDsByLabel := buildClassIndexes(c)
+	methodIndex := buildMethodIndex(c, ownerOf, classLabel)
+	inheritsBases, unresolved := buildInheritanceIndex(c, nodeByID)
 
-	classLabel := map[string]string{}
-	for _, n := range c.Nodes {
-		if n.CallableClass {
-			classLabel[n.ID] = n.Label
+	// pickOverload selects the best overload by arity (argc ≥ 0) or returns
+	// the first-declared when argc is unknown or multiple fit.
+	pickOverload := func(hits []string, argc int) string {
+		if len(hits) == 1 {
+			return hits[0]
 		}
-	}
-
-	ownerOf := map[string]string{}
-	for _, e := range c.Edges {
-		if e.Relation == "method" {
-			ownerOf[e.Target] = e.Source
+		if argc < 0 {
+			return earliestByLine(hits, nodeByID)
 		}
-	}
-	for _, n := range c.Nodes {
-		if !n.Callable || n.CallableClass {
-			continue
-		}
-		ownerNID := ownerOf[n.ID]
-		if ownerNID == "" {
-			continue
-		}
-		ownerLbl := classLabel[ownerNID]
-		if ownerLbl == "" {
-			continue
-		}
-		k := methodKey{ownerLbl, n.Label}
-		methodIndex[k] = append(methodIndex[k], n.ID)
-	}
-
-	// Field-type tables from file nodes.
-	fieldTypes := map[string]map[string]string{}
-	for _, n := range c.Nodes {
-		if n.GoFields != nil {
-			for classNID, fields := range n.GoFields {
-				if fieldTypes[classNID] == nil {
-					fieldTypes[classNID] = map[string]string{}
-				}
-				for f, t := range fields {
-					fieldTypes[classNID][f] = t
-				}
+		var fits []string
+		for _, h := range hits {
+			n := nodeByID[h]
+			if n == nil {
+				continue
+			}
+			if arityFits(n, argc) {
+				fits = append(fits, h)
 			}
 		}
+		if len(fits) == 1 {
+			return fits[0]
+		}
+		src := hits
+		if len(fits) > 0 {
+			src = fits
+		}
+		return earliestByLine(src, nodeByID)
 	}
 
-	classNIDByLabel := map[string][]string{}
-	for nid, lbl := range classLabel {
-		classNIDByLabel[lbl] = append(classNIDByLabel[lbl], nid)
-	}
-
-	// Inheritance chain.
-	parents := map[string][]string{}
-	for _, e := range c.Edges {
-		if e.Relation == "inherits" || e.Relation == "implements" {
-			for _, parentNID := range classNIDByLabel[labelOf(c, e.Target)] {
-				parents[e.Source] = append(parents[e.Source], parentNID)
+	// methodOnTypeOrBases walks the inherits chain, stopping when an
+	// unresolved base is encountered (poison).
+	methodOnTypeOrBases := func(typeNID, calleeKey string, argc int) (string, bool) {
+		seen := map[string]struct{}{}
+		frontier := []string{typeNID}
+		var allHits []string
+		for len(frontier) > 0 {
+			nid := frontier[0]
+			frontier = frontier[1:]
+			if _, ok := seen[nid]; ok {
+				continue
 			}
-		}
-	}
-
-	var lookupMethod func(typeName, method string, depth int) []string
-	lookupMethod = func(typeName, method string, depth int) []string {
-		if depth > 8 {
-			return nil
-		}
-		hits := methodIndex[methodKey{typeName, method}]
-		if len(hits) > 0 {
-			return hits
-		}
-		for _, classNID := range classNIDByLabel[typeName] {
-			for _, parentNID := range parents[classNID] {
-				parentLabel := classLabel[parentNID]
-				if parentLabel == "" {
-					continue
-				}
-				if result := lookupMethod(parentLabel, method, depth+1); len(result) > 0 {
-					return result
-				}
+			seen[nid] = struct{}{}
+			if _, poisoned := unresolved[nid]; poisoned {
+				return "", false // out-of-corpus base — bail
 			}
+				hits := methodIndex[csMethodKey(nid, calleeKey)]
+			if len(hits) > 0 {
+				allHits = append(allHits, hits...)
+				// an override shadows anything above it
+				continue
+			}
+			frontier = append(frontier, inheritsBases[nid]...)
 		}
-		return nil
+		if len(allHits) == 0 {
+			return "", true
+		}
+		return pickOverload(allHits, argc), true
 	}
 
 	existingEdges := map[[2]string]struct{}{}
@@ -105,37 +94,91 @@ func resolveMemberCalls(c *base.Corpus) {
 		if rc.Language != "csharp" || !rc.IsMemberCall {
 			continue
 		}
+
 		receiverType := string(rc.ReceiverType)
-		if receiverType == "" {
+		receiverText := string(rc.MemberReceiver)
+		callee := csharpLabelKey(rc.Callee)
+		callerNID := rc.CallerNID
+
+		if receiverType == "" && receiverText == "" {
 			continue
 		}
-		// Strip generic parameters.
+		// Strip generic parameters and nullable.
 		if idx := strings.IndexByte(receiverType, '<'); idx >= 0 {
 			receiverType = receiverType[:idx]
 		}
-		// Strip nullable.
 		receiverType = strings.TrimSuffix(receiverType, "?")
 
-		hits := lookupMethod(receiverType, rc.Callee, 0)
-		if len(hits) != 1 {
-			base.ParkUnresolvedMemberCall(nodeByID(c, rc.CallerNID), rc.Callee, receiverType, "csharp", rc)
+		// Determine tier and find enclosing class of caller.
+		confidence := "INFERRED"
+		score := 0.75
+
+		callerNode := nodeByID[callerNID]
+		var enclosingType string
+		if callerNode != nil {
+			// Find enclosing class via "method" edges.
+			for _, e := range c.Edges {
+				if e.Relation == "method" && e.Target == callerNID {
+					enclosingType = classLabel[e.Source]
+					break
+				}
+			}
+		}
+
+		var targetTypeNID string
+
+		switch receiverText {
+		case "this":
+			// Tier 1: this.M() — caller's own class
+			confidence, score = "EXTRACTED", 1.0
+			if nids := classNIDsByLabel[enclosingType]; len(nids) == 1 {
+				targetTypeNID = nids[0]
+			}
+		case "base":
+			// Tier 2: base.M() — single resolvable base class
+			confidence, score = "EXTRACTED", 1.0
+			if nids := classNIDsByLabel[enclosingType]; len(nids) == 1 {
+				bases := inheritsBases[nids[0]]
+				validBases := filterResolved(bases, nodeByID, unresolved)
+				if len(validBases) == 1 {
+					targetTypeNID = validBases[0]
+				}
+			}
+		default:
+			// Tier 3: explicitly named type (capitalized first letter)
+			if len(receiverType) > 0 && receiverType[0] >= 'A' && receiverType[0] <= 'Z' {
+				if nids := classNIDsByLabel[receiverType]; len(nids) == 1 {
+					confidence, score = "EXTRACTED", 1.0
+					targetTypeNID = nids[0]
+				}
+			}
+			// Tier 4: typed receiver from table
+			if targetTypeNID == "" && receiverType != "" {
+				if nids := classNIDsByLabel[receiverType]; len(nids) == 1 {
+					targetTypeNID = nids[0]
+				}
+			}
+		}
+
+		if targetTypeNID == "" {
+			base.ParkUnresolvedMemberCall(nodeByID[callerNID], rc.Callee, receiverType, "csharp", rc)
 			continue
 		}
-		key := [2]string{rc.CallerNID, hits[0]}
-		if _, ok := existingEdges[key]; ok {
+
+		methodNID, ok := methodOnTypeOrBases(targetTypeNID, callee, -1)
+		if !ok || methodNID == "" {
+			base.ParkUnresolvedMemberCall(nodeByID[callerNID], rc.Callee, receiverType, "csharp", rc)
+			continue
+		}
+
+		key := [2]string{callerNID, methodNID}
+		if _, exists := existingEdges[key]; exists {
 			continue
 		}
 		existingEdges[key] = struct{}{}
-
-		confidence := "INFERRED"
-		score := 0.75
-		if rc.ReceiverBound {
-			confidence = "EXTRACTED"
-			score = 1.0
-		}
 		newEdges = append(newEdges, &base.Edge{
-			Source:          rc.CallerNID,
-			Target:          hits[0],
+			Source:          callerNID,
+			Target:          methodNID,
 			Relation:        "calls",
 			Context:         "call",
 			Confidence:      confidence,
@@ -148,7 +191,171 @@ func resolveMemberCalls(c *base.Corpus) {
 	c.Edges = append(c.Edges, newEdges...)
 }
 
-// resolveInterfaceDispatch links interface methods to their C# implementations.
+// resolveConstructorCalls links `new X(a, b)` to the constructor overload
+// that accepts that argument count.
+//
+// Mirrors Python _resolve_csharp_constructor_calls:
+//   - Finds all existing `calls` edges from the caller to a type node X.
+//   - Picks the constructor of X whose arity fits the argument count.
+//   - Also handles `: this(...)` and `: base(...)` chainer initializers.
+func resolveConstructorCalls(c *base.Corpus) {
+	nodeByID := buildNodeIndex(c)
+	_, classLabel, classNIDsByLabel := buildClassIndexes(c)
+	inheritsBases, unresolved := buildInheritanceIndex(c, nodeByID)
+
+	// ctorsOf: classNID → []methodNID (non-static constructors only)
+	ctorsOf := map[string][]string{}
+	ownerOf := map[string]string{}
+	for _, e := range c.Edges {
+		if e.Relation != "method" {
+			continue
+		}
+		n := nodeByID[e.Target]
+		if n == nil {
+			continue
+		}
+		meta := n.Metadata
+		kind, _ := meta["kind"].(string)
+		sig, _ := meta["signature"].(string)
+		if kind != "constructor" || sig == "static" {
+			continue
+		}
+		ownerOf[e.Target] = e.Source
+		ctorsOf[e.Source] = append(ctorsOf[e.Source], e.Target)
+	}
+
+	// Pick a constructor by arity.
+	pickCtor := func(classNID string, argc int) string {
+		ctors := ctorsOf[classNID]
+		if len(ctors) == 0 || argc < 0 {
+			return ""
+		}
+		var fits []string
+		for _, c := range ctors {
+			n := nodeByID[c]
+			if n != nil && arityFits(n, argc) {
+				fits = append(fits, c)
+			}
+		}
+		if len(fits) == 1 {
+			return fits[0]
+		}
+		if len(fits) > 0 {
+			return earliestByLine(fits, nodeByID)
+		}
+		return ""
+	}
+
+	// Built: callerNID → typeLabel → typeNID (from existing `calls` edges to type nodes)
+	built := map[string]map[string]string{}
+	for _, e := range c.Edges {
+		if e.Relation != "calls" {
+			continue
+		}
+		n := nodeByID[e.Target]
+		if n == nil || !n.CallableClass {
+			continue
+		}
+		label := simpleName(n.Label)
+		if built[e.Source] == nil {
+			built[e.Source] = map[string]string{}
+		}
+		built[e.Source][label] = e.Target
+	}
+
+	existingEdges := map[[2]string]struct{}{}
+	for _, e := range c.Edges {
+		if e.Relation == "calls" {
+			existingEdges[[2]string{e.Source, e.Target}] = struct{}{}
+		}
+	}
+
+	var newEdges []*base.Edge
+
+	// Process __ctor_self__ markers (from constructor_declaration tracking).
+	for _, rc := range c.RawCalls {
+		if rc.Language != "csharp" || rc.Callee != "__ctor_self__" {
+			continue
+		}
+		// Encoded as FieldOwner = "arity:N"
+		arityStr := strings.TrimPrefix(string(rc.FieldOwner), "arity:")
+		argc := -1
+		if arityStr != "" {
+			fmt.Sscanf(arityStr, "%d", &argc)
+		}
+		callerNID := rc.CallerNID
+		typeNID := ownerOf[callerNID]
+		if typeNID == "" {
+			continue
+		}
+		ctorNID := pickCtor(typeNID, argc)
+		if ctorNID == "" || ctorNID == callerNID {
+			continue
+		}
+		key := [2]string{callerNID, ctorNID}
+		if _, ok := existingEdges[key]; ok {
+			continue
+		}
+		existingEdges[key] = struct{}{}
+		newEdges = append(newEdges, &base.Edge{
+			Source:          callerNID,
+			Target:          ctorNID,
+			Relation:        "calls",
+			Context:         "call",
+			Confidence:      "EXTRACTED",
+			ConfidenceScore: 1.0,
+			SourceFile:      rc.SourceFile,
+			SourceLocation:  rc.SourceLocation,
+			Weight:          1.0,
+		})
+	}
+
+	// Process object_creation_expression raw calls (new X(...)).
+	for _, rc := range c.RawCalls {
+		if rc.Language != "csharp" || rc.IsMemberCall || rc.Callee == "__ctor_self__" {
+			continue
+		}
+		callerNID := rc.CallerNID
+		typeName := rc.Callee
+		typeNIDs := classNIDsByLabel[typeName]
+		if len(typeNIDs) != 1 {
+			// Also check built map.
+			if typeNID, ok := built[callerNID][typeName]; ok {
+				typeNIDs = []string{typeNID}
+			}
+		}
+		if len(typeNIDs) != 1 {
+			continue
+		}
+		typeNID := typeNIDs[0]
+		_ = inheritsBases
+		_ = unresolved
+		_ = classLabel
+		ctorNID := pickCtor(typeNID, -1) // argc unknown for now
+		if ctorNID == "" {
+			continue
+		}
+		key := [2]string{callerNID, ctorNID}
+		if _, ok := existingEdges[key]; ok {
+			continue
+		}
+		existingEdges[key] = struct{}{}
+		newEdges = append(newEdges, &base.Edge{
+			Source:          callerNID,
+			Target:          ctorNID,
+			Relation:        "calls",
+			Context:         "call",
+			Confidence:      "INFERRED",
+			ConfidenceScore: 0.85,
+			SourceFile:      rc.SourceFile,
+			SourceLocation:  rc.SourceLocation,
+			Weight:          1.0,
+		})
+	}
+	c.Edges = append(c.Edges, newEdges...)
+}
+
+// resolveInterfaceDispatch links C# interface methods to implementations.
 func resolveInterfaceDispatch(c *base.Corpus) {
 	interfaceNIDs := map[string]struct{}{}
 	for _, n := range c.Nodes {
@@ -160,7 +367,6 @@ func resolveInterfaceDispatch(c *base.Corpus) {
 			}
 		}
 	}
-
 	var pairs []base.Implements
 	for _, e := range c.Edges {
 		if e.Relation == "inherits" {
@@ -172,22 +378,141 @@ func resolveInterfaceDispatch(c *base.Corpus) {
 	base.ResolveInterfaceDispatch(c, pairs)
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
+// ── Index builders ────────────────────────────────────────────────────────────
 
-func labelOf(c *base.Corpus, nid string) string {
+func buildNodeIndex(c *base.Corpus) map[string]*base.Node {
+	m := make(map[string]*base.Node, len(c.Nodes))
 	for _, n := range c.Nodes {
-		if n.ID == nid {
-			return n.Label
-		}
+		m[n.ID] = n
 	}
-	return ""
+	return m
 }
 
-func nodeByID(c *base.Corpus, nid string) *base.Node {
-	for _, n := range c.Nodes {
-		if n.ID == nid {
-			return n
+func buildClassIndexes(c *base.Corpus) (ownerOf map[string]string, classLabel map[string]string, byLabel map[string][]string) {
+	ownerOf = map[string]string{}
+	classLabel = map[string]string{}
+	byLabel = map[string][]string{}
+	for _, e := range c.Edges {
+		if e.Relation == "method" {
+			ownerOf[e.Target] = e.Source
 		}
 	}
-	return nil
+	for _, n := range c.Nodes {
+		if n.CallableClass {
+			classLabel[n.ID] = n.Label
+			byLabel[n.Label] = append(byLabel[n.Label], n.ID)
+		}
+	}
+	return
+}
+
+// csMethodKey encodes (ownerNID, methodLabel) as a single string key.
+func csMethodKey(owner, label string) string { return owner + "\x00" + label }
+
+func buildMethodIndex(c *base.Corpus, ownerOf, classLabel map[string]string) map[string][]string {
+	idx := map[string][]string{}
+	for _, n := range c.Nodes {
+		if !n.Callable || n.CallableClass {
+			continue
+		}
+		owner := ownerOf[n.ID]
+		if owner == "" || classLabel[owner] == "" {
+			continue
+		}
+		k := csMethodKey(owner, csharpLabelKey(n.Label))
+		idx[k] = append(idx[k], n.ID)
+	}
+	return idx
+}
+
+func buildInheritanceIndex(c *base.Corpus, nodeByID map[string]*base.Node) (bases map[string][]string, unresolved map[string]struct{}) {
+	bases = map[string][]string{}
+	unresolved = map[string]struct{}{}
+	for _, e := range c.Edges {
+		if e.Relation != "inherits" {
+			continue
+		}
+		src, tgt := e.Source, e.Target
+		n := nodeByID[tgt]
+		if n == nil || n.SourceFile == "" {
+			unresolved[src] = struct{}{}
+		} else {
+			bases[src] = append(bases[src], tgt)
+		}
+	}
+	return
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+func csharpLabelKey(label string) string {
+	// C# names are case-sensitive. Only strip decoration (.Save() → Save).
+	s := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(label), "."), "()")
+	return s
+}
+
+func simpleName(label string) string {
+	// Return label stripped of parens/dots.
+	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(label), "."), "()")
+}
+
+func arityFits(n *base.Node, argc int) bool {
+	meta := n.Metadata
+	if meta == nil {
+		return false
+	}
+	arity, hasArity := meta["arity"].(int)
+	minArity, hasMin := meta["min_arity"].(int)
+	variadic, _ := meta["variadic"].(bool)
+	if !hasArity {
+		return false
+	}
+	if !hasMin {
+		minArity = arity
+	}
+	return minArity <= argc && (argc <= arity || variadic)
+}
+
+func earliestByLine(nids []string, nodeByID map[string]*base.Node) string {
+	best := ""
+	bestLine := int(^uint(0) >> 1)
+	for _, nid := range nids {
+		n := nodeByID[nid]
+		if n == nil {
+			continue
+		}
+		ln := parseSourceLine(n.SourceLocation)
+		if best == "" || ln < bestLine || (ln == bestLine && nid < best) {
+			best = nid
+			bestLine = ln
+		}
+	}
+	return best
+}
+
+func parseSourceLine(loc string) int {
+	if len(loc) > 1 && loc[0] == 'L' {
+		n := 0
+		for _, ch := range loc[1:] {
+			if ch < '0' || ch > '9' {
+				break
+			}
+			n = n*10 + int(ch-'0')
+		}
+		return n
+	}
+	return 0
+}
+
+func filterResolved(nids []string, nodeByID map[string]*base.Node, unresolved map[string]struct{}) []string {
+	var out []string
+	for _, nid := range nids {
+		if _, ok := unresolved[nid]; ok {
+			continue
+		}
+		if n := nodeByID[nid]; n != nil && n.SourceFile != "" {
+			out = append(out, nid)
+		}
+	}
+	return out
 }

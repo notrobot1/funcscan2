@@ -184,17 +184,38 @@ func ExtractCSharp(path string) (*base.FileResult, error) {
 func (x *csharpExtractor) text(n *sitter.Node) string { return readText(n, x.source) }
 
 func (x *csharpExtractor) addNode(nid, label string, ln int) {
+	x.addNodeWithMeta(nid, label, ln, -1, false, "")
+}
+
+func (x *csharpExtractor) addNodeWithMeta(nid, label string, ln, arity int, variadic bool, kind string) {
 	if _, ok := x.seenIDs[nid]; ok {
 		return
 	}
 	x.seenIDs[nid] = struct{}{}
-	x.nodes = append(x.nodes, &base.Node{
+	n := &base.Node{
 		ID:             nid,
 		Label:          label,
 		FileType:       "code",
 		SourceFile:     x.strPath,
 		SourceLocation: fmt.Sprintf("L%d", ln),
-	})
+	}
+	if arity >= 0 || kind != "" {
+		meta := map[string]any{}
+		if arity >= 0 {
+			meta["arity"] = arity
+			if variadic {
+				meta["variadic"] = true
+				meta["min_arity"] = arity - 1
+			} else {
+				meta["min_arity"] = arity
+			}
+		}
+		if kind != "" {
+			meta["kind"] = kind
+		}
+		n.Metadata = meta
+	}
+	x.nodes = append(x.nodes, n)
 }
 
 func (x *csharpExtractor) addEdge(src, tgt, relation, context string, ln int) {
@@ -434,23 +455,54 @@ func (x *csharpExtractor) walkMethod(node *sitter.Node, classNID, className stri
 		return
 	}
 
-	nid := base.MakeID(x.stem, className, methodName)
-	if _, ok := x.seenIDs[nid]; ok {
-		params := node.ChildByFieldName("parameters")
-		paramCount := 0
-		if params != nil {
-			for _, c := range namedChildren(params) {
-				if strings.HasSuffix(c.Kind(), "parameter") {
-					paramCount++
+	// Count parameters for arity metadata and overload disambiguation.
+	params := node.ChildByFieldName("parameters")
+	paramCount := 0
+	isVariadic := false
+	if params != nil {
+		for _, c := range namedChildren(params) {
+			if c.Kind() == "parameter" {
+				// Check for params keyword (variadic array).
+				for _, pc := range children(c) {
+					if pc.Kind() == "params" {
+						isVariadic = true
+					}
 				}
+				paramCount++
 			}
 		}
+	}
+
+	// Determine node kind: constructor, operator, or regular method.
+	nodeKind := ""
+	switch node.Kind() {
+	case "constructor_declaration":
+		nodeKind = "constructor"
+	case "operator_declaration", "conversion_operator_declaration":
+		nodeKind = "operator"
+	}
+
+	nid := base.MakeID(x.stem, className, methodName)
+	if _, ok := x.seenIDs[nid]; ok {
 		nid = base.MakeID(x.stem, className, methodName, fmt.Sprintf("%d", paramCount))
 	}
 
-	x.addNode(nid, methodName, line(node))
+	x.addNodeWithMeta(nid, methodName, line(node), paramCount, isVariadic, nodeKind)
 	x.addEdge(classNID, nid, "method", "method", line(node))
 	x.callableNIDs[nid] = struct{}{}
+
+	// Record constructor call sites with arity for constructor resolution pass.
+	if nodeKind == "constructor" {
+		x.rawCalls = append(x.rawCalls, &base.RawCall{
+			CallerNID:      nid,
+			Callee:         "__ctor_self__",
+			Language:       "csharp",
+			SourceFile:     x.strPath,
+			SourceLocation: fmt.Sprintf("L%d", line(node)),
+			// FieldOwner encodes arity for the constructor resolution pass.
+			FieldOwner: base.OptString(fmt.Sprintf("arity:%d", paramCount)),
+		})
+	}
 
 	// Collect parameter types for the call walk.
 	paramTypes := base.TypeTable{}
@@ -460,7 +512,6 @@ func (x *csharpExtractor) walkMethod(node *sitter.Node, classNID, className stri
 	paramTypes["this"] = className
 	paramTypes["base"] = className
 
-	params := node.ChildByFieldName("parameters")
 	if params != nil {
 		for _, param := range namedChildren(params) {
 			if param.Kind() == "parameter" {

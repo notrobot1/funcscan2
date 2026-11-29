@@ -10,6 +10,7 @@ func Language() base.Language {
 		Extract:    ExtractCSharp,
 		Resolvers: []base.Resolver{
 			{Name: "csharp_member_calls", Run: resolveMemberCalls},
+			{Name: "csharp_constructor_calls", Run: resolveConstructorCalls},
 			{Name: "csharp_interface_dispatch", Run: resolveInterfaceDispatch},
 		},
 	}

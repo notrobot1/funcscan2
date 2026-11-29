@@ -172,17 +172,32 @@ func ExtractJava(path string) (*base.FileResult, error) {
 func (x *javaExtractor) text(n *sitter.Node) string { return readText(n, x.source) }
 
 func (x *javaExtractor) addNode(nid, label string, ln int) {
+	x.addNodeWithMeta(nid, label, ln, -1, false)
+}
+
+func (x *javaExtractor) addNodeWithMeta(nid, label string, ln, arity int, variadic bool) {
 	if _, ok := x.seenIDs[nid]; ok {
 		return
 	}
 	x.seenIDs[nid] = struct{}{}
-	x.nodes = append(x.nodes, &base.Node{
+	n := &base.Node{
 		ID:             nid,
 		Label:          label,
 		FileType:       "code",
 		SourceFile:     x.strPath,
 		SourceLocation: fmt.Sprintf("L%d", ln),
-	})
+	}
+	if arity >= 0 {
+		meta := map[string]any{"arity": arity}
+		if variadic {
+			meta["variadic"] = true
+			meta["min_arity"] = arity - 1
+		} else {
+			meta["min_arity"] = arity
+		}
+		n.Metadata = meta
+	}
+	x.nodes = append(x.nodes, n)
 }
 
 func (x *javaExtractor) addEdge(src, tgt, relation, context string, ln int) {
@@ -217,8 +232,6 @@ func (x *javaExtractor) walkImport(node *sitter.Node) {
 			isWild = true
 		}
 	}
-	_ = isStatic
-
 	tgtID := base.MakeID(raw)
 	x.addEdge(x.fileNID, tgtID, "imports", "import", line(node))
 
@@ -227,10 +240,19 @@ func (x *javaExtractor) walkImport(node *sitter.Node) {
 		return
 	}
 	// Record simple-name → fqn for type lookup.
+	// For static imports (`import static pkg.Class.MEMBER`) the last segment
+	// is the member name; also record the class (second-to-last) for receiver
+	// type resolution.
 	parts := strings.Split(raw, ".")
 	simpleName := parts[len(parts)-1]
 	if simpleName != "" && simpleName != "*" {
 		x.importedClasses[simpleName] = raw
+	}
+	if isStatic && len(parts) >= 2 {
+		className := parts[len(parts)-2]
+		if className != "" {
+			x.importedClasses[className] = strings.Join(parts[:len(parts)-1], ".")
+		}
 	}
 }
 
@@ -354,22 +376,28 @@ func (x *javaExtractor) walkMethod(node *sitter.Node, classNID, className string
 		return
 	}
 
-	nid := base.MakeID(x.stem, className, methodName)
-	// Disambiguate overloads by parameter count if needed.
-	if _, ok := x.seenIDs[nid]; ok {
-		params := node.ChildByFieldName("parameters")
-		paramCount := 0
-		if params != nil {
-			for _, c := range namedChildren(params) {
-				if strings.HasSuffix(c.Kind(), "parameter") {
-					paramCount++
-				}
+	// Count parameters for arity metadata and overload disambiguation.
+	params := node.ChildByFieldName("parameters")
+	paramCount := 0
+	isVariadic := false
+	if params != nil {
+		for _, c := range namedChildren(params) {
+			if c.Kind() == "formal_parameter" {
+				paramCount++
+			} else if c.Kind() == "spread_parameter" {
+				paramCount++
+				isVariadic = true
 			}
 		}
+	}
+
+	nid := base.MakeID(x.stem, className, methodName)
+	// Disambiguate overloads: salt by param count when id already taken.
+	if _, ok := x.seenIDs[nid]; ok {
 		nid = base.MakeID(x.stem, className, methodName, fmt.Sprintf("%d", paramCount))
 	}
 
-	x.addNode(nid, methodName, line(node))
+	x.addNodeWithMeta(nid, methodName, line(node), paramCount, isVariadic)
 	x.addEdge(classNID, nid, "method", "method", line(node))
 	x.callableNIDs[nid] = struct{}{}
 
@@ -381,7 +409,6 @@ func (x *javaExtractor) walkMethod(node *sitter.Node, classNID, className string
 	paramTypes["this"] = className
 	paramTypes["super"] = className
 
-	params := node.ChildByFieldName("parameters")
 	if params != nil {
 		for _, param := range namedChildren(params) {
 			if param.Kind() == "formal_parameter" || param.Kind() == "spread_parameter" {
