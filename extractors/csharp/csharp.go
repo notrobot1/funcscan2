@@ -60,7 +60,8 @@ type csharpExtractor struct {
 
 	callableNIDs      map[string]struct{}
 	callableClassNIDs map[string]struct{}
-	interfaceNIDs     map[string]struct{}
+	interfaceNIDs  map[string]struct{}
+	staticClassNIDs map[string]struct{} // static classes (potential extension method hosts)
 
 	// localTypes: simple name → nodeID (declared in this file)
 	localTypes map[string]string
@@ -120,6 +121,7 @@ func ExtractCSharp(path string) (*base.FileResult, error) {
 		callableNIDs:      map[string]struct{}{},
 		callableClassNIDs: map[string]struct{}{},
 		interfaceNIDs:     map[string]struct{}{},
+		staticClassNIDs:   map[string]struct{}{},
 		localTypes:        map[string]string{},
 		fieldTypes:        map[string]map[string]string{},
 		usingAliases:      map[string]string{},
@@ -216,6 +218,24 @@ func (x *csharpExtractor) addNodeWithMeta(nid, label string, ln, arity int, vari
 		n.Metadata = meta
 	}
 	x.nodes = append(x.nodes, n)
+}
+
+// emitTypeRef emits a `references` edge from src to the named type.
+func (x *csharpExtractor) emitTypeRef(srcNID, typeName, context string, ln int) {
+	if typeName == "" || csharpBuiltins.has(typeName) {
+		return
+	}
+	tgtID := base.MakeID(typeName)
+	x.edges = append(x.edges, &base.Edge{
+		Source:         srcNID,
+		Target:         tgtID,
+		Relation:       "references",
+		Context:        context,
+		Confidence:     "EXTRACTED",
+		SourceFile:     x.strPath,
+		SourceLocation: fmt.Sprintf("L%d", ln),
+		Weight:         1.0,
+	})
 }
 
 func (x *csharpExtractor) addEdge(src, tgt, relation, context string, ln int) {
@@ -327,6 +347,11 @@ func (x *csharpExtractor) walkTypeDecl(node *sitter.Node, parentNID, nsScope str
 	if node.Kind() == "interface_declaration" {
 		x.interfaceNIDs[nid] = struct{}{}
 	}
+	// Detect static class (potential extension method host).
+	// A `static class` has "static" in its modifiers.
+	if node.Kind() == "class_declaration" && x.hasModifier(node, "static") {
+		x.staticClassNIDs[nid] = struct{}{}
+	}
 
 	// Base types / interfaces.
 	x.walkBaseList(node, nid)
@@ -355,8 +380,23 @@ func (x *csharpExtractor) walkTypeDecl(node *sitter.Node, parentNID, nsScope str
 			x.walkTypeDecl(member, nid, nsScope+"."+simpleName)
 		case member.Kind() == "field_declaration":
 			x.walkField(member, fields)
+			// References edge: field's declared type.
+			for _, c := range namedChildren(member) {
+				if c.Kind() == "variable_declaration" {
+					typeNode := c.ChildByFieldName("type")
+					if typeNode != nil {
+						x.emitTypeRef(nid, x.simpleTypeName(typeNode), "field", line(member))
+					}
+					break
+				}
+			}
 		case member.Kind() == "property_declaration":
 			x.walkProperty(member, fields)
+			// References edge: property's declared type.
+			typeNode := member.ChildByFieldName("type")
+			if typeNode != nil {
+				x.emitTypeRef(nid, x.simpleTypeName(typeNode), "field", line(member))
+			}
 		}
 	}
 	if len(fields) > 0 {
@@ -487,9 +527,54 @@ func (x *csharpExtractor) walkMethod(node *sitter.Node, classNID, className stri
 		nid = base.MakeID(x.stem, className, methodName, fmt.Sprintf("%d", paramCount))
 	}
 
+	// Extract return type (C# uses "returns" field, not "type").
+	retType := ""
+	if nodeKind == "" { // only regular methods have a meaningful return type
+		retNode := node.ChildByFieldName("returns")
+		if retNode != nil {
+			retType = x.simpleTypeName(retNode)
+		}
+	}
+
 	x.addNodeWithMeta(nid, methodName, line(node), paramCount, isVariadic, nodeKind)
+	// Store return type for chained receiver resolution.
+	if retType != "" && !csharpBuiltins.has(retType) {
+		for _, n := range x.nodes {
+			if n.ID == nid {
+				if n.Metadata == nil {
+					n.Metadata = map[string]any{}
+				}
+				n.Metadata["_ret"] = retType
+				break
+			}
+		}
+	}
 	x.addEdge(classNID, nid, "method", "method", line(node))
 	x.callableNIDs[nid] = struct{}{}
+
+	// Detect extension method: static class + first parameter with `this` modifier.
+	if _, isStatic := x.staticClassNIDs[classNID]; isStatic && nodeKind == "" {
+		if extType := x.isExtensionMethod(params); extType != "" {
+			// Store extension metadata for the resolver pass.
+			for _, n := range x.nodes {
+				if n.ID == nid {
+					if n.Metadata == nil {
+						n.Metadata = map[string]any{}
+					}
+					n.Metadata["extension"] = true
+					n.Metadata["extended_type"] = extType
+					n.Metadata["arity"] = paramCount - 1 // minus the `this` param
+					n.Metadata["min_arity"] = paramCount - 1
+					break
+				}
+			}
+		}
+	}
+
+	// References edge: return type.
+	if retType != "" {
+		x.emitTypeRef(nid, retType, "return_type", line(node))
+	}
 
 	// Record constructor call sites with arity for constructor resolution pass.
 	if nodeKind == "constructor" {
@@ -499,8 +584,7 @@ func (x *csharpExtractor) walkMethod(node *sitter.Node, classNID, className stri
 			Language:       "csharp",
 			SourceFile:     x.strPath,
 			SourceLocation: fmt.Sprintf("L%d", line(node)),
-			// FieldOwner encodes arity for the constructor resolution pass.
-			FieldOwner: base.OptString(fmt.Sprintf("arity:%d", paramCount)),
+			FieldOwner:     base.OptString(fmt.Sprintf("arity:%d", paramCount)),
 		})
 	}
 
@@ -517,8 +601,15 @@ func (x *csharpExtractor) walkMethod(node *sitter.Node, classNID, className stri
 			if param.Kind() == "parameter" {
 				pName := param.ChildByFieldName("name")
 				pType := param.ChildByFieldName("type")
-				if pName != nil && pType != nil {
-					paramTypes.SetDefault(x.text(pName), x.simpleTypeName(pType))
+				if pName != nil {
+					typeName := ""
+					if pType != nil {
+						typeName = x.simpleTypeName(pType)
+						paramTypes.SetDefault(x.text(pName), typeName)
+						x.emitTypeRef(nid, typeName, "parameter_type", line(param))
+					} else {
+						paramTypes.SetDefault(x.text(pName), "")
+					}
 				}
 			}
 		}
@@ -667,6 +758,49 @@ func (x *csharpExtractor) recordNewCall(node *sitter.Node, callerNID string) {
 		SourceFile:     x.strPath,
 		SourceLocation: fmt.Sprintf("L%d", line(node)),
 	})
+}
+
+// hasModifier checks if a declaration node has a modifier of the given keyword.
+func (x *csharpExtractor) hasModifier(node *sitter.Node, keyword string) bool {
+	for _, c := range children(node) {
+		if c.Kind() == "modifier" && x.text(c) == keyword {
+			return true
+		}
+		// modifiers can also be in a modifier_list
+		if c.Kind() == "modifier_list" {
+			for _, m := range children(c) {
+				if m.Kind() == "modifier" && x.text(m) == keyword {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// isExtensionMethod checks if a method has `this T` as its first parameter.
+// Returns the extended type name if it's an extension method.
+func (x *csharpExtractor) isExtensionMethod(params *sitter.Node) string {
+	if params == nil {
+		return ""
+	}
+	for _, param := range namedChildren(params) {
+		if param.Kind() != "parameter" {
+			continue
+		}
+		// First parameter with "this" modifier → extension method.
+		for _, c := range children(param) {
+			if c.Kind() == "this" {
+				// The type follows.
+				typeNode := param.ChildByFieldName("type")
+				if typeNode != nil {
+					return x.simpleTypeName(typeNode)
+				}
+			}
+		}
+		break // Only check first parameter.
+	}
+	return ""
 }
 
 // ── Type name helpers ─────────────────────────────────────────────────────────

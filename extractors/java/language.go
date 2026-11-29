@@ -12,6 +12,7 @@ func Language() base.Language {
 		Extract:    ExtractJava,
 		Resolvers: []base.Resolver{
 			{Name: "java_member_calls", Run: resolveMemberCalls},
+			{Name: "java_chained_calls", Run: resolveChainedCalls},
 			{Name: "java_interface_dispatch", Run: resolveInterfaceDispatch},
 		},
 	}

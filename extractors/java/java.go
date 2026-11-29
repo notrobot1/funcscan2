@@ -213,6 +213,25 @@ func (x *javaExtractor) addEdge(src, tgt, relation, context string, ln int) {
 	})
 }
 
+// emitTypeRef emits a `references` edge from src to the named type (if it's
+// not a builtin). Mirrors Python _semantic_reference_edge.
+func (x *javaExtractor) emitTypeRef(srcNID, typeName, context string, ln int) {
+	if typeName == "" || javaBuiltins.has(typeName) {
+		return
+	}
+	tgtID := x.resolveType(typeName)
+	x.edges = append(x.edges, &base.Edge{
+		Source:         srcNID,
+		Target:         tgtID,
+		Relation:       "references",
+		Context:        context,
+		Confidence:     "EXTRACTED",
+		SourceFile:     x.strPath,
+		SourceLocation: fmt.Sprintf("L%d", ln),
+		Weight:         1.0,
+	})
+}
+
 // ── Import handling ───────────────────────────────────────────────────────────
 
 func (x *javaExtractor) walkImport(node *sitter.Node) {
@@ -283,8 +302,29 @@ func (x *javaExtractor) walkTypeDecl(node *sitter.Node, parentNID, outerClass st
 		x.interfaceNIDs[nid] = struct{}{}
 	}
 
-	// Walk superclass/interfaces for inheritance edges.
+	// Walk superclass/interfaces for inheritance + reference edges.
 	x.walkSuperTypes(node, nid)
+	// references to super types.
+	for _, child := range children(node) {
+		switch child.Kind() {
+		case "superclass":
+			for _, c := range children(child) {
+				if name := x.simpleTypeName(c); name != "" {
+					x.emitTypeRef(nid, name, "type", line(child))
+				}
+			}
+		case "super_interfaces", "extends_interfaces":
+			for _, c := range children(child) {
+				if c.Kind() == "type_list" {
+					for _, t := range children(c) {
+						if name := x.simpleTypeName(t); name != "" {
+							x.emitTypeRef(nid, name, "type", line(c))
+						}
+					}
+				}
+			}
+		}
+	}
 
 	// Walk class body.
 	body := node.ChildByFieldName("body")
@@ -310,6 +350,13 @@ func (x *javaExtractor) walkTypeDecl(node *sitter.Node, parentNID, outerClass st
 			x.walkTypeDecl(member, nid, qualName)
 		case member.Kind() == "field_declaration":
 			x.walkField(member, fields)
+			// References edge from class to field's declared type.
+			typeNode := member.ChildByFieldName("type")
+			if typeNode != nil {
+				if typeName := x.simpleTypeName(typeNode); typeName != "" {
+					x.emitTypeRef(nid, typeName, "field", line(member))
+				}
+			}
 		}
 	}
 	if len(fields) > 0 {
@@ -346,6 +393,7 @@ func (x *javaExtractor) walkSuperTypes(node *sitter.Node, classNID string) {
 }
 
 // walkField records a field declaration's type for the type table.
+// Also emits a `references` edge from the enclosing class to the field's type.
 func (x *javaExtractor) walkField(node *sitter.Node, fields map[string]string) {
 	typeNode := node.ChildByFieldName("type")
 	typeName := ""
@@ -363,6 +411,10 @@ func (x *javaExtractor) walkField(node *sitter.Node, fields map[string]string) {
 			}
 		}
 	}
+	// References edge: field's declared type.
+	// We emit from the classNID but we don't have it here — it's emitted
+	// from walkTypeDecl after calling walkField.
+	// (Stored in fieldRefTypes to be emitted by the caller.)
 }
 
 // walkMethod emits a method/constructor node and walks its call sites.
@@ -397,7 +449,36 @@ func (x *javaExtractor) walkMethod(node *sitter.Node, classNID, className string
 		nid = base.MakeID(x.stem, className, methodName, fmt.Sprintf("%d", paramCount))
 	}
 
+	// Extract return type for chained-receiver resolution (_java_ret).
+	retType := ""
+	if node.Kind() == "method_declaration" {
+		typeNode := node.ChildByFieldName("type")
+		if typeNode == nil {
+			// Some grammars put return type as first named child.
+			for _, c := range namedChildren(node) {
+				if c.Kind() != "identifier" && c != nameNode {
+					retType = x.simpleTypeName(c)
+					break
+				}
+			}
+		} else {
+			retType = x.simpleTypeName(typeNode)
+		}
+	}
+
 	x.addNodeWithMeta(nid, methodName, line(node), paramCount, isVariadic)
+	// Store return type on the node for chained receiver resolution.
+	if retType != "" && !javaBuiltins.has(retType) {
+		for _, n := range x.nodes {
+			if n.ID == nid {
+				if n.Metadata == nil {
+					n.Metadata = map[string]any{}
+				}
+				n.Metadata["_ret"] = retType
+				break
+			}
+		}
+	}
 	x.addEdge(classNID, nid, "method", "method", line(node))
 	x.callableNIDs[nid] = struct{}{}
 
@@ -414,11 +495,24 @@ func (x *javaExtractor) walkMethod(node *sitter.Node, classNID, className string
 			if param.Kind() == "formal_parameter" || param.Kind() == "spread_parameter" {
 				pName := param.ChildByFieldName("name")
 				pType := param.ChildByFieldName("type")
-				if pName != nil && pType != nil {
-					paramTypes.SetDefault(x.text(pName), x.simpleTypeName(pType))
+				if pName != nil {
+					typeName := ""
+					if pType != nil {
+						typeName = x.simpleTypeName(pType)
+						paramTypes.SetDefault(x.text(pName), typeName)
+						// References edge: parameter type.
+						x.emitTypeRef(nid, typeName, "parameter_type", line(param))
+					} else {
+						paramTypes.SetDefault(x.text(pName), "")
+					}
 				}
 			}
 		}
+	}
+
+	// References edge: return type.
+	if retType != "" {
+		x.emitTypeRef(nid, retType, "return_type", line(node))
 	}
 
 	// Walk method body for calls.

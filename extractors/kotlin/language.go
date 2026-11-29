@@ -12,6 +12,7 @@ func Language() base.Language {
 		Extract:    ExtractKotlin,
 		Resolvers: []base.Resolver{
 			{Name: "kotlin_import_targets", Run: resolveImportTargets},
+			{Name: "kotlin_qualified_calls", Run: resolveQualifiedCalls},
 			{Name: "kotlin_member_calls", Run: resolveMemberCalls},
 			{Name: "kotlin_interface_dispatch", Run: resolveInterfaceDispatch},
 		},

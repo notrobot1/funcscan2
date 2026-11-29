@@ -78,6 +78,133 @@ func resolveImportTargets(c *base.Corpus) {
 	}
 }
 
+// resolveQualifiedCalls resolves Kotlin fully-qualified call expressions.
+//
+// `com.example.nav.NavGraph()` or `Pkg.method()` are stored as RawCalls with
+// FieldOwner = "qualified_prefix:<prefix>" (emitted by recordNavCall when the
+// entire receiver chain is bare identifiers). This pass resolves them using
+// the package index built from metadata["namespace"] on nodes.
+//
+// Mirrors Python _resolve_kotlin_qualified_calls: single-candidate guard at
+// every step, EXTRACTED confidence for unique FQN matches.
+func resolveQualifiedCalls(c *base.Corpus) {
+	// Build package index: pkg → {label → []nodeID}
+	pkgCallables := map[string]map[string][]string{}  // top-level callables
+	pkgTypes := map[string]map[string][]string{}       // top-level classes
+	for _, n := range c.Nodes {
+		if n.SourceFile == "" {
+			continue
+		}
+		pkg, _ := n.Metadata["namespace"].(string)
+		if pkg == "" {
+			continue
+		}
+		label := cleanLabel(n.Label)
+		if label == "" {
+			continue
+		}
+		if n.Callable && !n.CallableClass {
+			if pkgCallables[pkg] == nil {
+				pkgCallables[pkg] = map[string][]string{}
+			}
+			pkgCallables[pkg][label] = append(pkgCallables[pkg][label], n.ID)
+		}
+		if n.CallableClass {
+			if pkgTypes[pkg] == nil {
+				pkgTypes[pkg] = map[string][]string{}
+			}
+			pkgTypes[pkg][label] = append(pkgTypes[pkg][label], n.ID)
+		}
+	}
+
+	// Method index: classNID → {methodLabel → []methodNID}
+	ownerOf := map[string]string{}
+	for _, e := range c.Edges {
+		if e.Relation == "method" {
+			ownerOf[e.Target] = e.Source
+		}
+	}
+	type methodKey struct{ owner, label string }
+	methodIndex := map[methodKey][]string{}
+	for _, n := range c.Nodes {
+		if !n.Callable || n.CallableClass {
+			continue
+		}
+		owner := ownerOf[n.ID]
+		if owner == "" {
+			continue
+		}
+		k := methodKey{owner, cleanLabel(n.Label)}
+		methodIndex[k] = append(methodIndex[k], n.ID)
+	}
+
+	existingEdges := map[[2]string]struct{}{}
+	for _, e := range c.Edges {
+		if e.Relation == "calls" {
+			existingEdges[[2]string{e.Source, e.Target}] = struct{}{}
+		}
+	}
+
+	var newEdges []*base.Edge
+	for _, rc := range c.RawCalls {
+		if rc.Language != "kotlin" || !rc.IsMemberCall {
+			continue
+		}
+		prefix := strings.TrimPrefix(string(rc.FieldOwner), "qualified_prefix:")
+		if !strings.HasPrefix(string(rc.FieldOwner), "qualified_prefix:") || prefix == "" {
+			continue
+		}
+		callee := cleanLabel(rc.Callee)
+		callerNID := rc.CallerNID
+
+		var candidates []string
+
+		// Case 1: prefix is a known package → look for top-level callable or class.
+		if callables := pkgCallables[prefix]; len(callables[callee]) == 1 {
+			candidates = callables[callee]
+		} else if types := pkgTypes[prefix]; len(types[callee]) == 1 {
+			candidates = types[callee]
+		} else {
+			// Case 2: prefix = pkg.TypeName → look for method on that type.
+			lastDot := strings.LastIndex(prefix, ".")
+			if lastDot < 0 {
+				continue
+			}
+			pkg := prefix[:lastDot]
+			typeName := prefix[lastDot+1:]
+			typeNIDs := pkgTypes[pkg][typeName]
+			if len(typeNIDs) != 1 {
+				continue
+			}
+			methods := methodIndex[methodKey{typeNIDs[0], callee}]
+			if len(methods) == 1 {
+				candidates = methods
+			}
+		}
+
+		if len(candidates) != 1 {
+			continue
+		}
+		key := [2]string{callerNID, candidates[0]}
+		if _, ok := existingEdges[key]; ok {
+			continue
+		}
+		existingEdges[key] = struct{}{}
+		newEdges = append(newEdges, &base.Edge{
+			Source:          callerNID,
+			Target:          candidates[0],
+			Relation:        "calls",
+			Context:         "call",
+			Confidence:      "EXTRACTED",
+			ConfidenceScore: 1.0,
+			SourceFile:      rc.SourceFile,
+			SourceLocation:  rc.SourceLocation,
+			Weight:          1.0,
+		})
+	}
+	c.Edges = append(c.Edges, newEdges...)
+}
+
 // resolveMemberCalls binds Kotlin `Receiver.method()` calls where the receiver
 // is a known class/object declared in the corpus.
 //

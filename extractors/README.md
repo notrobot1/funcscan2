@@ -128,10 +128,9 @@ result, err := extractors.Extract(files, extractors.Options{Root: "path/to/repo"
 **Соответствие Python:** `_resolve_csharp_member_calls`, `_resolve_csharp_constructor_calls`, `_blank_csharp_preprocessor`, `_escape_csharp_contextual_names`.
 
 **Известные ограничения:**
-- Нет extension method resolution (`_resolve_csharp_extension_calls`)
-- Нет namespace-aware type resolver (`CsharpNameResolver`) — разрешение только по bare label
+- Namespace resolver упрощён: нет полного `scope_chain` анализа, только same-ns + using-imported ns приоритет
 - Нет `var` type inference через return types
-- Нет field-chaining (`x.F.M()`)
+- Нет field-chaining (`x.F.M()`) — только прямые chained calls через `_ret`
 
 ---
 
@@ -154,8 +153,8 @@ result, err := extractors.Extract(files, extractors.Options{Root: "path/to/repo"
 **Соответствие Python:** `_resolve_kotlin_import_targets`, `_resolve_kotlin_member_calls`, `kotlin_dispatch.py`.
 
 **Известные ограничения:**
-- Нет qualified call resolution `com.example.Pkg.method()` (`_resolve_kotlin_qualified_calls`)
-- argc не записывается при разборе AST (нет arity-based overload selection)
+- argc не записывается в RawCall при разборе AST (нет arity-based overload selection)
+- Полный `CsharpNameResolver` со scope_chain не реализован (упрощённый variant — same-ns + using)
 
 ---
 
@@ -207,15 +206,20 @@ files
 | C# contextual names | `_escape_csharp_contextual_names` | `preprocess.go` | ✅ упрощённый |
 | C# member calls | `_resolve_csharp_member_calls` | `csharp/resolve.go` | ✅ 4-tier confidence |
 | C# constructor calls | `_resolve_csharp_constructor_calls` | `csharp/resolve.go` | ✅ |
-| C# extension methods | `_resolve_csharp_extension_calls` | — | ❌ не реализовано |
-| C# namespace resolver | `CsharpNameResolver` | — | ❌ только bare label |
+| C# extension methods | `_resolve_csharp_extension_calls` | `csharp/resolve.go` | ✅ детекция + упрощённый resolver |
+| C# namespace resolver | `CsharpNameResolver` | `resolveTypeWithNamespace()` | ✅ упрощённый (same-ns + using priority) |
+| C# chained receivers | внутри member calls resolver | `resolveChainedCallsCS()` | ✅ 1 hop через `_ret` |
 | Kotlin extraction | `extract.py extract_kotlin` | `extractors/kotlin` | ✅ полное |
 | Kotlin import rewrite | `_resolve_kotlin_import_targets` | `kotlin/resolve.go` | ✅ |
 | Kotlin member calls | `_resolve_kotlin_member_calls` | `kotlin/resolve.go` | ✅ object singletons |
-| Kotlin qualified calls | `_resolve_kotlin_qualified_calls` | — | ❌ не реализовано |
+| Kotlin qualified calls | `_resolve_kotlin_qualified_calls` | `kotlin/resolve.go` | ✅ |
+| Kotlin chained receivers | — | `kotlin.go` recordNavCall | ✅ пробрасываются как raw calls |
 | Interface dispatch | `interface_dispatch.py` | `base.ResolveInterfaceDispatch` | ✅ |
 | confidence_score | везде | везде | ✅ |
 | arity metadata | везде | везде | ✅ |
-| references edges | `_semantic_reference_edge` | — | ❌ не реализовано |
-| Chained receivers | везде | — | ❌ не реализовано |
-| Return type tracking | Java/C# | — | ❌ не реализовано |
+| references edges | `_semantic_reference_edge` | Java/C#/Kotlin extractors | ✅ field, param, return_type |
+| Return type tracking | Java/C# | `metadata._ret` | ✅ Java, C#, Kotlin |
+| Java chained receivers | `_java_ret` lookup | `resolveChainedCalls()` | ✅ 1 hop |
+| Full CsharpNameResolver (scope_chain) | `CsharpNameResolver` | — | ❌ только same-ns + using |
+| C# `var` type inference | — | — | ❌ не реализовано |
+| Generic type substitution | — | — | ❌ не реализовано |

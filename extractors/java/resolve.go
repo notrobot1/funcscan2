@@ -282,6 +282,107 @@ func resolveMemberCalls(c *base.Corpus) {
 	c.Edges = append(c.Edges, newEdges...)
 }
 
+// resolveChainedCalls resolves one-hop chained receiver calls using `_ret`
+// metadata stored on method nodes.
+//
+// When `a.foo()` is resolved to methodFoo, and `a.foo().bar()` has an
+// unresolved receiver (empty ReceiverType), this pass looks up `_ret` on
+// methodFoo and uses the return type to find the target of `bar()`.
+//
+// Only one hop is resolved (no recursion). Confidence: INFERRED 0.75
+// (the receiver is not explicitly typed in source).
+func resolveChainedCalls(c *base.Corpus) {
+	retOf := map[string]string{}
+	for _, n := range c.Nodes {
+		if ret, ok := n.Metadata["_ret"].(string); ok && ret != "" {
+			retOf[n.ID] = ret
+		}
+	}
+	if len(retOf) == 0 {
+		return
+	}
+
+	callerTargets := map[string][]string{}
+	for _, e := range c.Edges {
+		if e.Relation == "calls" {
+			callerTargets[e.Source] = append(callerTargets[e.Source], e.Target)
+		}
+	}
+
+	classNIDsByLabel := map[string][]string{}
+	for _, n := range c.Nodes {
+		if n.CallableClass && isJVMFile(c, n.SourceFile) {
+			classNIDsByLabel[n.Label] = append(classNIDsByLabel[n.Label], n.ID)
+		}
+	}
+	ownerOf2 := map[string]string{}
+	for _, e := range c.Edges {
+		if e.Relation == "method" {
+			ownerOf2[e.Target] = e.Source
+		}
+	}
+	type mkey struct{ ownerNID, label string }
+	methodIdx := map[mkey][]string{}
+	for _, n := range c.Nodes {
+		if !n.Callable || n.CallableClass {
+			continue
+		}
+		owner := ownerOf2[n.ID]
+		if owner == "" {
+			continue
+		}
+		k := mkey{owner, labelKey(n.Label)}
+		methodIdx[k] = append(methodIdx[k], n.ID)
+	}
+
+	existingEdges := map[[2]string]struct{}{}
+	for _, e := range c.Edges {
+		if e.Relation == "calls" {
+			existingEdges[[2]string{e.Source, e.Target}] = struct{}{}
+		}
+	}
+
+	var newEdges []*base.Edge
+	for _, rc := range c.RawCalls {
+		if rc.Language != "java" || !rc.IsMemberCall || string(rc.ReceiverType) != "" {
+			continue
+		}
+		callee := labelKey(rc.Callee)
+		for _, prevTarget := range callerTargets[rc.CallerNID] {
+			retType := retOf[prevTarget]
+			if retType == "" {
+				continue
+			}
+			classNIDs := classNIDsByLabel[retType]
+			if len(classNIDs) != 1 {
+				continue
+			}
+			hits := methodIdx[mkey{classNIDs[0], callee}]
+			if len(hits) != 1 {
+				continue
+			}
+			key := [2]string{rc.CallerNID, hits[0]}
+			if _, ok := existingEdges[key]; ok {
+				break
+			}
+			existingEdges[key] = struct{}{}
+			newEdges = append(newEdges, &base.Edge{
+				Source:          rc.CallerNID,
+				Target:          hits[0],
+				Relation:        "calls",
+				Context:         "call",
+				Confidence:      "INFERRED",
+				ConfidenceScore: 0.75,
+				SourceFile:      rc.SourceFile,
+				SourceLocation:  rc.SourceLocation,
+				Weight:          1.0,
+			})
+			break
+		}
+	}
+	c.Edges = append(c.Edges, newEdges...)
+}
+
 // resolveInterfaceDispatch links Java interface methods to implementations.
 func resolveInterfaceDispatch(c *base.Corpus) {
 	interfaceNIDs := map[string]struct{}{}

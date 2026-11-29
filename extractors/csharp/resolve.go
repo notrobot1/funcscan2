@@ -147,15 +147,16 @@ func resolveMemberCalls(c *base.Corpus) {
 		default:
 			// Tier 3: explicitly named type (capitalized first letter)
 			if len(receiverType) > 0 && receiverType[0] >= 'A' && receiverType[0] <= 'Z' {
-				if nids := classNIDsByLabel[receiverType]; len(nids) == 1 {
+				// Use namespace-aware resolver to prefer same-namespace types.
+				if nid := resolveTypeWithNamespace(c, receiverType, callerNID, classNIDsByLabel, nodeByID); nid != "" {
 					confidence, score = "EXTRACTED", 1.0
-					targetTypeNID = nids[0]
+					targetTypeNID = nid
 				}
 			}
-			// Tier 4: typed receiver from table
+			// Tier 4: typed receiver from table — also namespace-aware.
 			if targetTypeNID == "" && receiverType != "" {
-				if nids := classNIDsByLabel[receiverType]; len(nids) == 1 {
-					targetTypeNID = nids[0]
+				if nid := resolveTypeWithNamespace(c, receiverType, callerNID, classNIDsByLabel, nodeByID); nid != "" {
+					targetTypeNID = nid
 				}
 			}
 		}
@@ -355,6 +356,237 @@ func resolveConstructorCalls(c *base.Corpus) {
 	c.Edges = append(c.Edges, newEdges...)
 }
 
+// resolveExtensionCalls binds C# extension method calls to their declaration.
+//
+// An extension method `recv.Ext(args)` is static dispatch: it's declared on
+// a static class with `this T` as first parameter. This pass:
+//  1. Collects all extension method nodes (metadata.extension = true).
+//  2. For each unresolved member call (no match in resolveMemberCalls), checks
+//     if any extension method with the same name accepts the receiver's type.
+//  3. Single candidate guard: if exactly one extension matches, emits INFERRED edge.
+//
+// Simplified port of Python _resolve_csharp_extension_calls:
+// does not implement full namespace visibility or open generic handling.
+func resolveExtensionCalls(c *base.Corpus) {
+	nodeByID := buildNodeIndex(c)
+	_, classLabel, classNIDsByLabel := buildClassIndexes(c)
+	inheritsBases, unresolved := buildInheritanceIndex(c, nodeByID)
+
+	// Collect extension methods by name.
+	type extMethod struct {
+		methodNID    string
+		extendedType string
+	}
+	extByName := map[string][]extMethod{}
+	for _, n := range c.Nodes {
+		if n.Metadata == nil {
+			continue
+		}
+		if ext, _ := n.Metadata["extension"].(bool); !ext {
+			continue
+		}
+		extType, _ := n.Metadata["extended_type"].(string)
+		if extType == "" {
+			continue
+		}
+		key := csharpLabelKey(n.Label)
+		extByName[key] = append(extByName[key], extMethod{n.ID, extType})
+	}
+	if len(extByName) == 0 {
+		return
+	}
+
+	// Build set of calls already resolved.
+	resolvedCallers := map[[2]string]struct{}{}
+	for _, e := range c.Edges {
+		if e.Relation == "calls" {
+			resolvedCallers[[2]string{e.Source, e.Target}] = struct{}{}
+		}
+	}
+
+	// Build "already called" set per caller+method to avoid checking again.
+	callerMethodSeen := map[[2]string]struct{}{}
+	for _, e := range c.Edges {
+		if e.Relation == "calls" {
+			n := nodeByID[e.Target]
+			if n != nil {
+				callerMethodSeen[[2]string{e.Source, csharpLabelKey(n.Label)}] = struct{}{}
+			}
+		}
+	}
+
+	// reachableTypes: for a given classNID, the set of types it and its bases name.
+	var reachableTypes func(typeNID string, depth int) map[string]struct{}
+	reachableTypes = func(typeNID string, depth int) map[string]struct{} {
+		if depth > 8 {
+			return nil
+		}
+		result := map[string]struct{}{classLabel[typeNID]: {}}
+		for _, base := range inheritsBases[typeNID] {
+			if _, ok := unresolved[base]; ok {
+				return nil // poisoned
+			}
+			for t := range reachableTypes(base, depth+1) {
+				result[t] = struct{}{}
+			}
+		}
+		return result
+	}
+
+	existingEdges := map[[2]string]struct{}{}
+	for _, e := range c.Edges {
+		if e.Relation == "calls" {
+			existingEdges[[2]string{e.Source, e.Target}] = struct{}{}
+		}
+	}
+
+	var newEdges []*base.Edge
+	for _, rc := range c.RawCalls {
+		if rc.Language != "csharp" || !rc.IsMemberCall {
+			continue
+		}
+		callee := csharpLabelKey(rc.Callee)
+		callerNID := rc.CallerNID
+
+		// Skip if already resolved.
+		if _, ok := callerMethodSeen[[2]string{callerNID, callee}]; ok {
+			continue
+		}
+
+		extensions := extByName[callee]
+		if len(extensions) == 0 {
+			continue
+		}
+
+		receiverType := csharpLabelKey(string(rc.ReceiverType))
+		if receiverType == "" {
+			continue
+		}
+
+		// Find receiver's class node.
+		typeNIDs := classNIDsByLabel[receiverType]
+		if len(typeNIDs) == 0 {
+			continue
+		}
+
+		// Get all types the receiver can be (itself + bases).
+		var receiverTypes map[string]struct{}
+		if len(typeNIDs) == 1 {
+			receiverTypes = reachableTypes(typeNIDs[0], 0)
+		}
+
+		// Find matching extension(s).
+		var candidates []string
+		for _, ext := range extensions {
+			extType := csharpLabelKey(ext.extendedType)
+			if extType == "" {
+				candidates = append(candidates, ext.methodNID)
+				continue
+			}
+			if receiverTypes != nil {
+				if _, ok := receiverTypes[extType]; ok {
+					candidates = append(candidates, ext.methodNID)
+				}
+			} else if extType == receiverType {
+				candidates = append(candidates, ext.methodNID)
+			}
+		}
+
+		if len(candidates) != 1 {
+			continue
+		}
+		key := [2]string{callerNID, candidates[0]}
+		if _, ok := existingEdges[key]; ok {
+			continue
+		}
+		existingEdges[key] = struct{}{}
+		newEdges = append(newEdges, &base.Edge{
+			Source:          callerNID,
+			Target:          candidates[0],
+			Relation:        "calls",
+			Context:         "call",
+			Confidence:      "INFERRED",
+			ConfidenceScore: 0.75,
+			SourceFile:      rc.SourceFile,
+			SourceLocation:  rc.SourceLocation,
+			Weight:          1.0,
+		})
+	}
+	c.Edges = append(c.Edges, newEdges...)
+}
+
+// resolveChainedCallsCS resolves one-hop chained receiver calls in C# using `_ret`.
+func resolveChainedCallsCS(c *base.Corpus) {
+	retOf := map[string]string{}
+	for _, n := range c.Nodes {
+		if ret, ok := n.Metadata["_ret"].(string); ok && ret != "" {
+			retOf[n.ID] = ret
+		}
+	}
+	if len(retOf) == 0 {
+		return
+	}
+
+	callerTargets := map[string][]string{}
+	for _, e := range c.Edges {
+		if e.Relation == "calls" {
+			callerTargets[e.Source] = append(callerTargets[e.Source], e.Target)
+		}
+	}
+
+	nodeByID := buildNodeIndex(c)
+	ownerOf, classLabel, classNIDsByLabel := buildClassIndexes(c)
+	methodIndex := buildMethodIndex(c, ownerOf, classLabel)
+
+	existingEdges := map[[2]string]struct{}{}
+	for _, e := range c.Edges {
+		if e.Relation == "calls" {
+			existingEdges[[2]string{e.Source, e.Target}] = struct{}{}
+		}
+	}
+	_ = nodeByID
+
+	var newEdges []*base.Edge
+	for _, rc := range c.RawCalls {
+		if rc.Language != "csharp" || !rc.IsMemberCall || string(rc.ReceiverType) != "" {
+			continue
+		}
+		callee := csharpLabelKey(rc.Callee)
+		for _, prevTarget := range callerTargets[rc.CallerNID] {
+			retType := retOf[prevTarget]
+			if retType == "" {
+				continue
+			}
+			classNIDs := classNIDsByLabel[csharpLabelKey(retType)]
+			if len(classNIDs) != 1 {
+				continue
+			}
+			hits := methodIndex[csMethodKey(classNIDs[0], callee)]
+			if len(hits) != 1 {
+				continue
+			}
+			key := [2]string{rc.CallerNID, hits[0]}
+			if _, ok := existingEdges[key]; ok {
+				break
+			}
+			existingEdges[key] = struct{}{}
+			newEdges = append(newEdges, &base.Edge{
+				Source:          rc.CallerNID,
+				Target:          hits[0],
+				Relation:        "calls",
+				Context:         "call",
+				Confidence:      "INFERRED",
+				ConfidenceScore: 0.75,
+				SourceFile:      rc.SourceFile,
+				SourceLocation:  rc.SourceLocation,
+				Weight:          1.0,
+			})
+			break
+		}
+	}
+	c.Edges = append(c.Edges, newEdges...)
+}
+
 // resolveInterfaceDispatch links C# interface methods to implementations.
 func resolveInterfaceDispatch(c *base.Corpus) {
 	interfaceNIDs := map[string]struct{}{}
@@ -376,6 +608,102 @@ func resolveInterfaceDispatch(c *base.Corpus) {
 		}
 	}
 	base.ResolveInterfaceDispatch(c, pairs)
+}
+
+// resolveTypeWithNamespace selects the best matching class node for typeName,
+// preferring types that share a namespace with the caller node.
+//
+// This is a simplified port of Python's CsharpNameResolver.resolve_type_name:
+// it doesn't implement full scope_chain analysis but correctly handles the most
+// common case — same-namespace types are preferred over same-name types from
+// unrelated namespaces, reducing false cross-namespace bindings.
+//
+// Resolution order:
+//  1. Types in the same namespace as caller → if exactly one, return it
+//  2. Types in a using-imported namespace (via import edges from caller's file) → if one, return it
+//  3. All types with that bare name → if exactly one globally, return it
+//  4. Otherwise: nil (ambiguous or absent)
+func resolveTypeWithNamespace(c *base.Corpus, typeName string, callerNID string, classNIDsByLabel map[string][]string, nodeByID map[string]*base.Node) string {
+	candidates := classNIDsByLabel[typeName]
+	if len(candidates) == 0 {
+		return ""
+	}
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+
+	// Find caller's namespace.
+	callerNS := ""
+	callerFile := ""
+	if caller := nodeByID[callerNID]; caller != nil {
+		callerNS, _ = caller.Metadata["namespace"].(string)
+		callerFile = caller.SourceFile
+	}
+	// If not on caller node, walk up to find enclosing node with namespace.
+	if callerNS == "" {
+		for _, n := range c.Nodes {
+			if n.SourceFile == callerFile && n.Metadata != nil {
+				if ns, ok := n.Metadata["namespace"].(string); ok && ns != "" {
+					callerNS = ns
+					break
+				}
+			}
+		}
+	}
+
+	// Step 1: same namespace.
+	if callerNS != "" {
+		var sameNS []string
+		for _, nid := range candidates {
+			n := nodeByID[nid]
+			if n == nil {
+				continue
+			}
+			ns, _ := n.Metadata["namespace"].(string)
+			if ns == callerNS {
+				sameNS = append(sameNS, nid)
+			}
+		}
+		if len(sameNS) == 1 {
+			return sameNS[0]
+		}
+	}
+
+	// Step 2: imported namespaces (using directives from caller's file).
+	importedNS := map[string]struct{}{}
+	for _, e := range c.Edges {
+		if e.Relation != "imports" || e.SourceFile != callerFile {
+			continue
+		}
+		// Import target's label is the namespace name.
+		if n := nodeByID[e.Target]; n != nil {
+			if n.Type == "namespace" {
+				importedNS[n.Label] = struct{}{}
+			}
+		}
+	}
+	if len(importedNS) > 0 {
+		var imported []string
+		for _, nid := range candidates {
+			n := nodeByID[nid]
+			if n == nil {
+				continue
+			}
+			ns, _ := n.Metadata["namespace"].(string)
+			if _, ok := importedNS[ns]; ok {
+				imported = append(imported, nid)
+			}
+		}
+		if len(imported) == 1 {
+			return imported[0]
+		}
+	}
+
+	// Step 3: global unique.
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+	return "" // ambiguous
 }
 
 // ── Index builders ────────────────────────────────────────────────────────────

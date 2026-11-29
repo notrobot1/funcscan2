@@ -215,6 +215,24 @@ func (x *kotlinExtractor) addEdge(src, tgt, relation, context string, ln int) {
 	})
 }
 
+// emitTypeRef emits a `references` edge from src to the named type.
+func (x *kotlinExtractor) emitTypeRef(srcNID, typeName, context string, ln int) {
+	if typeName == "" || kotlinBuiltins.has(typeName) {
+		return
+	}
+	tgtID := base.MakeID(typeName)
+	x.edges = append(x.edges, &base.Edge{
+		Source:         srcNID,
+		Target:         tgtID,
+		Relation:       "references",
+		Context:        context,
+		Confidence:     "EXTRACTED",
+		SourceFile:     x.strPath,
+		SourceLocation: fmt.Sprintf("L%d", ln),
+		Weight:         1.0,
+	})
+}
+
 // ── Import handling ───────────────────────────────────────────────────────────
 
 func (x *kotlinExtractor) walkImport(node *sitter.Node) {
@@ -417,6 +435,20 @@ func (x *kotlinExtractor) walkObjectDecl(node *sitter.Node, parentNID, outerClas
 			x.walkFunctionDecl(member, nid, simpleName, fields)
 		case "property_declaration":
 			x.walkPropertyDecl(member, fields)
+			// References edge: property's declared type.
+			seenColon := false
+			for _, c := range children(member) {
+				if c.Kind() == ":" {
+					seenColon = true
+					continue
+				}
+				if seenColon {
+					if typeName := x.simpleTypeName(c); typeName != "" {
+						x.emitTypeRef(nid, typeName, "field", line(member))
+					}
+					break
+				}
+			}
 		case "class_declaration":
 			x.walkClassDecl(member, nid, qualName)
 		}
@@ -542,6 +574,39 @@ func (x *kotlinExtractor) walkFunctionDecl(node *sitter.Node, classNID, classNam
 	}
 	x.callableNIDs[nid] = struct{}{}
 
+	// Extract return type (after ":" following the parameter list).
+	retType := ""
+	seenParams := false
+	seenColon := false
+	for _, c := range children(node) {
+		if c.Kind() == "function_value_parameters" {
+			seenParams = true
+			continue
+		}
+		if seenParams && c.Kind() == ":" {
+			seenColon = true
+			continue
+		}
+		if seenColon {
+			retType = x.simpleTypeName(c)
+			break
+		}
+	}
+
+	// Store return type for chained receiver resolution.
+	if retType != "" && !kotlinBuiltins.has(retType) {
+		for _, n := range x.nodes {
+			if n.ID == nid {
+				if n.Metadata == nil {
+					n.Metadata = map[string]any{}
+				}
+				n.Metadata["_ret"] = retType
+				break
+			}
+		}
+		x.emitTypeRef(nid, retType, "return_type", line(node))
+	}
+
 	// Build parameter type table.
 	paramTypes := base.TypeTable{}
 	for k, v := range classFields {
@@ -550,7 +615,7 @@ func (x *kotlinExtractor) walkFunctionDecl(node *sitter.Node, classNID, classNam
 	if className != "" {
 		paramTypes["this"] = className
 	}
-	x.collectParams(node, paramTypes)
+	x.collectParamsWithRefs(node, paramTypes, nid)
 
 	// Walk function body for calls.
 	body := node.ChildByFieldName("body")
@@ -631,6 +696,45 @@ func (x *kotlinExtractor) collectParams(node *sitter.Node, table base.TypeTable)
 				typeName := ""
 				if pType != nil {
 					typeName = x.simpleTypeName(pType)
+				}
+				table.SetDefault(x.text(pName), typeName)
+			}
+		}
+	}
+}
+
+// collectParamsWithRefs collects parameter types AND emits references edges.
+func (x *kotlinExtractor) collectParamsWithRefs(node *sitter.Node, table base.TypeTable, callerNID string) {
+	for _, c := range children(node) {
+		if c.Kind() != "function_value_parameters" {
+			continue
+		}
+		for _, param := range namedChildren(c) {
+			if param.Kind() != "parameter" {
+				continue
+			}
+			var pName *sitter.Node
+			var pType *sitter.Node
+			seenColon := false
+			for _, pc := range children(param) {
+				if pc.Kind() == "identifier" || pc.Kind() == "simple_identifier" {
+					if pName == nil {
+						pName = pc
+					}
+				}
+				if pc.Kind() == ":" {
+					seenColon = true
+					continue
+				}
+				if seenColon && pType == nil {
+					pType = pc
+				}
+			}
+			if pName != nil {
+				typeName := ""
+				if pType != nil {
+					typeName = x.simpleTypeName(pType)
+					x.emitTypeRef(callerNID, typeName, "parameter_type", line(param))
 				}
 				table.SetDefault(x.text(pName), typeName)
 			}
@@ -754,12 +858,44 @@ func (x *kotlinExtractor) recordNavCall(nav *sitter.Node, callerNID, selfType st
 			receiverType = t
 			receiverBound = true
 		} else {
-			// Could be a class name (object call) or unresolved variable.
 			receiverType = receiver
 		}
+	case "navigation_expression":
+		// Chained navigation: `a.b.c.Method()` — try to extract as qualified prefix.
+		// Collect all segments: if all are bare identifiers, it's a qualified call.
+		qualPrefix := x.flattenNavChain(receiverNode)
+		if qualPrefix != "" {
+			// Qualified call: `com.example.Foo.method()` or `Pkg.method()`
+			// Use Receiver field to store qualified prefix.
+			x.rawCalls = append(x.rawCalls, &base.RawCall{
+				CallerNID:      callerNID,
+				Callee:         callee,
+				IsMemberCall:   true,
+				Language:       "kotlin",
+				Receiver:       base.OptString(qualPrefix),
+				SourceFile:     x.strPath,
+				SourceLocation: fmt.Sprintf("L%d", ln),
+				// FieldOwner: "qualified_prefix" marker
+				FieldOwner: base.OptString("qualified_prefix:" + qualPrefix),
+			})
+			return
+		}
+		// Otherwise fall through — walk the inner nav for chained receiver.
+		x.recordNavCall(receiverNode, callerNID, selfType, typeTable, ln)
+		return
 	case "call_expression":
-		// Chained: `foo().bar()` — walk the inner call.
+		// Chained: `foo().bar()` — try to type via _ret of the inner call.
 		x.recordCall(receiverNode, callerNID, selfType, typeTable)
+		// Emit a chained member call with unknown receiver type.
+		x.rawCalls = append(x.rawCalls, &base.RawCall{
+			CallerNID:      callerNID,
+			Callee:         callee,
+			IsMemberCall:   true,
+			Language:       "kotlin",
+			MemberReceiver: base.OptString("__chained__"),
+			SourceFile:     x.strPath,
+			SourceLocation: fmt.Sprintf("L%d", ln),
+		})
 		return
 	}
 
@@ -785,6 +921,31 @@ func (x *kotlinExtractor) recordNavCall(nav *sitter.Node, callerNID, selfType st
 		rc.FieldOwner = base.OptString("kotlin_object_receiver:" + receiverType)
 	}
 	x.rawCalls = append(x.rawCalls, rc)
+}
+
+// flattenNavChain collects all identifiers from a navigation_expression chain.
+// Returns "a.b.c" if the entire chain is bare identifiers, "" otherwise.
+func (x *kotlinExtractor) flattenNavChain(node *sitter.Node) string {
+	var parts []string
+	var collect func(*sitter.Node) bool
+	collect = func(n *sitter.Node) bool {
+		switch n.Kind() {
+		case "identifier", "simple_identifier":
+			parts = append(parts, x.text(n))
+			return true
+		case "navigation_expression":
+			named := namedChildren(n)
+			if len(named) < 2 {
+				return false
+			}
+			return collect(named[0]) && collect(named[len(named)-1])
+		}
+		return false // non-identifier (call, etc.) — not a simple qualified chain
+	}
+	if !collect(node) {
+		return ""
+	}
+	return strings.Join(parts, ".")
 }
 
 // ── Type name helpers ─────────────────────────────────────────────────────────

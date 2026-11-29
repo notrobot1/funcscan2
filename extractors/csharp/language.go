@@ -11,6 +11,8 @@ func Language() base.Language {
 		Resolvers: []base.Resolver{
 			{Name: "csharp_member_calls", Run: resolveMemberCalls},
 			{Name: "csharp_constructor_calls", Run: resolveConstructorCalls},
+			{Name: "csharp_extension_calls", Run: resolveExtensionCalls},
+			{Name: "csharp_chained_calls", Run: resolveChainedCallsCS},
 			{Name: "csharp_interface_dispatch", Run: resolveInterfaceDispatch},
 		},
 	}
