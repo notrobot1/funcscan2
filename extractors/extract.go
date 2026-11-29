@@ -23,6 +23,8 @@ import (
 	"sync"
 
 	"github.com/notrobot1/funcscan2/extractors/base"
+	clang "github.com/notrobot1/funcscan2/extractors/c"
+	"github.com/notrobot1/funcscan2/extractors/cpp"
 	"github.com/notrobot1/funcscan2/extractors/csharp"
 	golang "github.com/notrobot1/funcscan2/extractors/go"
 	"github.com/notrobot1/funcscan2/extractors/java"
@@ -82,6 +84,8 @@ func init() {
 	Register(java.Language())
 	Register(csharp.Language())
 	Register(kotlin.Language())
+	Register(clang.Language())
+	Register(cpp.Language())
 }
 
 // Register adds a language, or replaces the one already registered under the

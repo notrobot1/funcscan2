@@ -65,6 +65,44 @@ result, err := extractors.Extract(files, extractors.Options{Root: "path/to/repo"
 
 ## Поддерживаемые языки
 
+### C (`.c`, `.h`)
+
+**Экстрактор:** `extractors/c` (пакет `clang`)
+
+- Узлы: файл, функция, struct/union (typedef), enum
+- Рёбра: `contains`, `imports` (`#include`), `calls`, `references` (тип поля/параметра/return)
+- Кросс-файловые проходы:
+  - `resolveIncludeEdges` — разрешает bare-stem цели `#include "foo.h"` к реальным file node IDs (порт Python `_resolve_c_include_edges`)
+  - `resolveMemberCalls` — `obj.field()` / `obj->method()` через struct field-type table
+
+**Соответствие Python:** `extract_c`, `_import_c`, `_C_CONFIG`.
+
+---
+
+### C++ (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`)
+
+**Экстрактор:** `extractors/cpp`
+
+- Узлы: файл, namespace, class/struct/union/enum, метод, функция
+- Рёбра: `contains`, `method`, `inherits`, `imports`, `calls`, `references`
+- Метаданные: `namespace`, `kind: "abstract"` для pure-virtual классов, `_ret`, `_cpp_qualified`, `_cpp_class`
+- Кросс-файловые проходы:
+  - `resolveIncludeEdges` — то же что для C
+  - `attachOutOfLineMethods` — прикрепляет `Foo::bar()` определения к классу `Foo` через `method` ребро (порт Python `_attach_cpp_out_of_line_methods`)
+  - `resolveMemberCalls` — 2-tier confidence:
+    - **EXTRACTED (1.0):** `Foo::bar()` или `this->bar()` — тип указан явно
+    - **INFERRED (0.85):** `obj.bar()` — тип из таблицы полей/параметров
+    - Inheritance walk: `lookupMethod` рекурсивно по `inherits`
+
+**Соответствие Python:** `extract_cpp`, `_CPP_CONFIG`, `_resolve_cpp_member_calls`, `_attach_cpp_out_of_line_methods`, `_resolve_c_include_edges`.
+
+**Известные ограничения:**
+- Нет обработки C++ preprocessor conditional blocks (#if/#ifdef внутри class body)
+- Нет шаблонных специализаций (`template<> class Foo<int>`)
+- Нет разрешения `std::` стандартных типов (намеренно — не в корпусе)
+
+---
+
 ### Go (`.go`)
 
 **Экстрактор:** `extractors/go`
@@ -196,6 +234,11 @@ files
 
 | Функция | Python | Go | Статус |
 |---------|--------|----|--------|
+| C extraction | `extract.py extract_c` | `extractors/c` | ✅ functions, structs, includes |
+| C++ extraction | `extract.py extract_cpp` | `extractors/cpp` | ✅ classes, methods, namespaces |
+| C include resolution | `_resolve_c_include_edges` | `c/resolve.go`, `cpp/resolve.go` | ✅ |
+| C++ out-of-line methods | `_attach_cpp_out_of_line_methods` | `cpp/resolve.go` | ✅ |
+| C++ member calls | `_resolve_cpp_member_calls` | `cpp/resolve.go` | ✅ 2-tier confidence |
 | Go extraction | `extract.py extract_python` (аналог) | `extractors/go` | ✅ полное |
 | Java extraction | `extract.py extract_java` | `extractors/java` | ✅ полное |
 | Java member calls | `_resolve_java_member_calls` | `java/resolve.go` | ✅ arity + 2-tier confidence |

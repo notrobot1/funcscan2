@@ -13,4 +13,6 @@ require (
 require (
 	github.com/mattn/go-pointer v0.0.1 // indirect
 	github.com/tree-sitter-grammars/tree-sitter-kotlin v1.1.0 // indirect
+	github.com/tree-sitter/tree-sitter-c v0.24.2 // indirect
+	github.com/tree-sitter/tree-sitter-cpp v0.23.4 // indirect
 )
