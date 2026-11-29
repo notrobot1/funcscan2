@@ -1,6 +1,7 @@
 package java
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/notrobot1/funcscan2/extractors/base"
@@ -351,6 +352,25 @@ func resolveChainedCalls(c *base.Corpus) {
 		for _, prevTarget := range callerTargets[rc.CallerNID] {
 			retType := retOf[prevTarget]
 			if retType == "" {
+				continue
+			}
+			// Generic substitution: "#N" → actual type arg from call site.
+			if strings.HasPrefix(retType, "#") {
+				typeArgsStr := string(rc.ImportPath)
+				if typeArgsStr != "" {
+					idx := 0
+					fmt.Sscanf(retType[1:], "%d", &idx)
+					args := strings.Split(typeArgsStr, ",")
+					if idx >= 0 && idx < len(args) {
+						retType = strings.TrimSpace(args[idx])
+					} else {
+						retType = ""
+					}
+				} else {
+					retType = ""
+				}
+			}
+			if retType == "" || strings.HasPrefix(retType, "#") {
 				continue
 			}
 			classNIDs := classNIDsByLabel[retType]

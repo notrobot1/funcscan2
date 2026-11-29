@@ -232,6 +232,32 @@ func (x *javaExtractor) emitTypeRef(srcNID, typeName, context string, ln int) {
 	})
 }
 
+// collectJavaTypeParams extracts generic type parameter names from a method/type declaration.
+// E.g., `<T extends Repository> T get(Class<T> cls)` → ["T"]
+func collectJavaTypeParams(node *sitter.Node, source []byte) []string {
+	var params []string
+	for _, c := range children(node) {
+		if c.Kind() != "type_parameters" {
+			continue
+		}
+		for _, tp := range namedChildren(c) {
+			if tp.Kind() == "type_parameter" {
+				// First child is the identifier.
+				for _, pc := range namedChildren(tp) {
+					if pc.Kind() == "identifier" || pc.Kind() == "type_identifier" {
+						if name := readText(pc, source); name != "" {
+							params = append(params, name)
+						}
+						break
+					}
+				}
+			}
+		}
+		break
+	}
+	return params
+}
+
 // ── Import handling ───────────────────────────────────────────────────────────
 
 func (x *javaExtractor) walkImport(node *sitter.Node) {
@@ -443,6 +469,9 @@ func (x *javaExtractor) walkMethod(node *sitter.Node, classNID, className string
 		}
 	}
 
+	// Collect generic type parameters: `<T>` in `<T> T get(Class<T> cls)`.
+	typeParams := collectJavaTypeParams(node, x.source)
+
 	nid := base.MakeID(x.stem, className, methodName)
 	// Disambiguate overloads: salt by param count when id already taken.
 	if _, ok := x.seenIDs[nid]; ok {
@@ -454,7 +483,6 @@ func (x *javaExtractor) walkMethod(node *sitter.Node, classNID, className string
 	if node.Kind() == "method_declaration" {
 		typeNode := node.ChildByFieldName("type")
 		if typeNode == nil {
-			// Some grammars put return type as first named child.
 			for _, c := range namedChildren(node) {
 				if c.Kind() != "identifier" && c != nameNode {
 					retType = x.simpleTypeName(c)
@@ -464,10 +492,17 @@ func (x *javaExtractor) walkMethod(node *sitter.Node, classNID, className string
 		} else {
 			retType = x.simpleTypeName(typeNode)
 		}
+		// Encode type parameter positions as "#N" for substitution.
+		for i, tp := range typeParams {
+			if retType == tp {
+				retType = fmt.Sprintf("#%d", i)
+				break
+			}
+		}
 	}
 
 	x.addNodeWithMeta(nid, methodName, line(node), paramCount, isVariadic)
-	// Store return type on the node for chained receiver resolution.
+	// Store return type and type params for generic/chained resolution.
 	if retType != "" && !javaBuiltins.has(retType) {
 		for _, n := range x.nodes {
 			if n.ID == nid {
@@ -475,6 +510,10 @@ func (x *javaExtractor) walkMethod(node *sitter.Node, classNID, className string
 					n.Metadata = map[string]any{}
 				}
 				n.Metadata["_ret"] = retType
+				if len(typeParams) > 0 {
+					n.Metadata["type_params"] = typeParams
+					n.Metadata["type_param_count"] = len(typeParams)
+				}
 				break
 			}
 		}

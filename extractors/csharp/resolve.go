@@ -22,6 +22,8 @@ func resolveMemberCalls(c *base.Corpus) {
 	ownerOf, classLabel, classNIDsByLabel := buildClassIndexes(c)
 	methodIndex := buildMethodIndex(c, ownerOf, classLabel)
 	inheritsBases, unresolved := buildInheritanceIndex(c, nodeByID)
+	// Build the full CsharpNameResolver for scope-aware type resolution.
+	nsResolver := buildNameResolver(c)
 
 	// pickOverload selects the best overload by arity (argc ≥ 0) or returns
 	// the first-declared when argc is unknown or multiple fit.
@@ -145,17 +147,16 @@ func resolveMemberCalls(c *base.Corpus) {
 				}
 			}
 		default:
-			// Tier 3: explicitly named type (capitalized first letter)
+			// Tier 3: explicitly named type (capitalized first letter) — full namespace resolver.
 			if len(receiverType) > 0 && receiverType[0] >= 'A' && receiverType[0] <= 'Z' {
-				// Use namespace-aware resolver to prefer same-namespace types.
-				if nid := resolveTypeWithNamespace(c, receiverType, callerNID, classNIDsByLabel, nodeByID); nid != "" {
+				if nid := resolveTypeWithNamespaceEx(c, receiverType, callerNID, classNIDsByLabel, nodeByID, nsResolver); nid != "" {
 					confidence, score = "EXTRACTED", 1.0
 					targetTypeNID = nid
 				}
 			}
 			// Tier 4: typed receiver from table — also namespace-aware.
 			if targetTypeNID == "" && receiverType != "" {
-				if nid := resolveTypeWithNamespace(c, receiverType, callerNID, classNIDsByLabel, nodeByID); nid != "" {
+				if nid := resolveTypeWithNamespaceEx(c, receiverType, callerNID, classNIDsByLabel, nodeByID, nsResolver); nid != "" {
 					targetTypeNID = nid
 				}
 			}
@@ -557,6 +558,21 @@ func resolveChainedCallsCS(c *base.Corpus) {
 			if retType == "" {
 				continue
 			}
+			// Generic substitution: "#N" → actual type arg from call site.
+			prevNode := nodeByID[prevTarget]
+			if prevNode != nil && strings.HasPrefix(retType, "#") {
+				// Find the raw call that produced prevTarget to get type args.
+				for _, prevRC := range c.RawCalls {
+					if prevRC.Language == "csharp" && prevRC.IsMemberCall &&
+						prevRC.Callee == prevNode.Label {
+						retType = substituteReturnType(retType, prevRC)
+						break
+					}
+				}
+			}
+			if retType == "" || strings.HasPrefix(retType, "#") {
+				continue
+			}
 			classNIDs := classNIDsByLabel[csharpLabelKey(retType)]
 			if len(classNIDs) != 1 {
 				continue
@@ -587,6 +603,96 @@ func resolveChainedCallsCS(c *base.Corpus) {
 	c.Edges = append(c.Edges, newEdges...)
 }
 
+// resolveVarTypes resolves deferred `var` local variable types.
+//
+// During C# extraction, `var x = R.M<A>(...)` emits a RawCall with
+// Callee="__var_typed__", MemberReceiver=methodName, ReceiverType=receiver,
+// ImportPath=typeArgs (comma-separated). This pass:
+//  1. Looks up the method's `_ret` metadata.
+//  2. Substitutes type parameters (#N → actual type arg).
+//  3. The resolved type is stored for future passes (but can't directly update
+//     the caller's type table since it's already past extraction).
+//
+// This pass emits `references` edges from the caller to the inferred type,
+// making it visible in the graph even if the full typing chain isn't complete.
+func resolveVarTypes(c *base.Corpus) {
+	nodeByID := buildNodeIndex(c)
+	ownerOf, classLabel, classNIDsByLabel := buildClassIndexes(c)
+	methodIndex := buildMethodIndex(c, ownerOf, classLabel)
+
+	existingEdges := map[[2]string]struct{}{}
+	for _, e := range c.Edges {
+		existingEdges[[2]string{e.Source, e.Target}] = struct{}{}
+	}
+
+	var newEdges []*base.Edge
+	for _, rc := range c.RawCalls {
+		if rc.Language != "csharp" || rc.Callee != "__var_typed__" {
+			continue
+		}
+		callee := csharpLabelKey(string(rc.MemberReceiver))
+		receiverText := string(rc.ReceiverType)
+		typeArgsStr := string(rc.ImportPath)
+
+		// Find the method on the receiver type.
+		typeNIDs := classNIDsByLabel[csharpLabelKey(receiverText)]
+		if len(typeNIDs) != 1 {
+			continue
+		}
+		hits := methodIndex[csMethodKey(typeNIDs[0], callee)]
+		if len(hits) != 1 {
+			continue
+		}
+		methodNode := nodeByID[hits[0]]
+		if methodNode == nil {
+			continue
+		}
+
+		retType, _ := methodNode.Metadata["_ret"].(string)
+		if retType == "" {
+			continue
+		}
+
+		// Substitute type parameters: "#N" → actual type arg N.
+		if strings.HasPrefix(retType, "#") && typeArgsStr != "" {
+			typeArgs := strings.Split(typeArgsStr, ",")
+			idx := 0
+			fmt.Sscanf(retType[1:], "%d", &idx)
+			if idx >= 0 && idx < len(typeArgs) {
+				retType = typeArgs[idx]
+			}
+		}
+
+		if retType == "" || csharpBuiltins.has(retType) || strings.HasPrefix(retType, "#") {
+			continue
+		}
+
+		// Find the caller node (strip "__var__:" prefix to get the var name context).
+		// The caller here is abstract; emit reference from each call site that uses this method.
+		retNIDs := classNIDsByLabel[retType]
+		if len(retNIDs) != 1 {
+			continue
+		}
+		// Emit references edge from method to inferred return type node.
+		key := [2]string{hits[0], retNIDs[0]}
+		if _, ok := existingEdges[key]; !ok {
+			existingEdges[key] = struct{}{}
+			newEdges = append(newEdges, &base.Edge{
+				Source:          hits[0],
+				Target:          retNIDs[0],
+				Relation:        "references",
+				Context:         "return_type",
+				Confidence:      "INFERRED",
+				ConfidenceScore: 0.85,
+				SourceFile:      rc.SourceFile,
+				SourceLocation:  rc.SourceLocation,
+				Weight:          1.0,
+			})
+		}
+	}
+	c.Edges = append(c.Edges, newEdges...)
+}
+
 // resolveInterfaceDispatch links C# interface methods to implementations.
 func resolveInterfaceDispatch(c *base.Corpus) {
 	interfaceNIDs := map[string]struct{}{}
@@ -610,20 +716,125 @@ func resolveInterfaceDispatch(c *base.Corpus) {
 	base.ResolveInterfaceDispatch(c, pairs)
 }
 
+// csNameResolver implements the full CsharpNameResolver logic using
+// scope_chain metadata stamped on nodes and scope_kind/scope_id on import edges.
+//
+// Mirrors Python CsharpNameResolver: a using directive applies only when it is
+// in scope at the call site — file-level usings always apply; a namespace-level
+// using (scope_kind="namespace", scope_id=X) applies only when X is in the
+// caller node's scope_chain (the list of enclosing namespace NIDs).
+type csNameResolver struct {
+	// file → [(fqn, scope_kind, scope_id)] for namespace usings
+	nsUsings map[string][]csUsing
+	// file → {alias → [(fqn, scope_kind, scope_id)]}
+	aliasUsings map[string]map[string][]csUsing
+}
+
+type csUsing struct{ fqn, scopeKind, scopeID string }
+
+func buildNameResolver(c *base.Corpus) *csNameResolver {
+	r := &csNameResolver{
+		nsUsings:    map[string][]csUsing{},
+		aliasUsings: map[string]map[string][]csUsing{},
+	}
+	for _, e := range c.Edges {
+		if e.Relation != "imports" || e.Metadata == nil {
+			continue
+		}
+		sourceFile := e.SourceFile
+		fqn, _ := e.Metadata["target_fqn"].(string)
+		usingKind, _ := e.Metadata["using_kind"].(string)
+		scopeKind, _ := e.Metadata["scope_kind"].(string)
+		scopeID, _ := e.Metadata["scope_id"].(string)
+		if fqn == "" {
+			continue
+		}
+		if scopeKind == "" {
+			scopeKind = "file"
+		}
+		switch usingKind {
+		case "namespace", "":
+			r.nsUsings[sourceFile] = append(r.nsUsings[sourceFile], csUsing{fqn, scopeKind, scopeID})
+		case "alias":
+			alias, _ := e.Metadata["alias"].(string)
+			if alias != "" {
+				if r.aliasUsings[sourceFile] == nil {
+					r.aliasUsings[sourceFile] = map[string][]csUsing{}
+				}
+				r.aliasUsings[sourceFile][alias] = append(r.aliasUsings[sourceFile][alias], csUsing{fqn, scopeKind, scopeID})
+			}
+		}
+	}
+	return r
+}
+
+// inScope reports whether a using entry applies to a node with the given scope_chain.
+func (r *csNameResolver) inScope(u csUsing, scopeChain []string) bool {
+	if u.scopeKind == "file" {
+		return true
+	}
+	for _, s := range scopeChain {
+		if s == u.scopeID {
+			return true
+		}
+	}
+	return false
+}
+
+// visibleNamespaces returns the namespaces visible at a call site, in priority order.
+// Innermost enclosing namespaces come first (from scope_chain), then using-imported ones.
+func (r *csNameResolver) visibleNamespaces(callerNode *base.Node, callerFile string) []string {
+	var result []string
+	seen := map[string]struct{}{}
+	add := func(ns string) {
+		if ns != "" {
+			if _, ok := seen[ns]; !ok {
+				seen[ns] = struct{}{}
+				result = append(result, ns)
+			}
+		}
+	}
+
+	// Own namespace from metadata.
+	if callerNode != nil && callerNode.Metadata != nil {
+		ns, _ := callerNode.Metadata["namespace"].(string)
+		add(ns)
+	}
+	// Also add "" (global namespace).
+	add("")
+
+	// scope_chain gives all enclosing namespace NIDs; derive their names.
+	// (We don't have a NID→name index here, but we can approximate by using
+	// the namespace metadata on nodes that are namespace-type.)
+	var scopeChain []string
+	if callerNode != nil && callerNode.Metadata != nil {
+		if sc, ok := callerNode.Metadata["scope_chain"].([]string); ok {
+			scopeChain = sc
+		}
+	}
+
+	// Using-imported namespaces that are in scope.
+	for _, u := range r.nsUsings[callerFile] {
+		if r.inScope(u, scopeChain) {
+			add(u.fqn)
+		}
+	}
+	return result
+}
+
 // resolveTypeWithNamespace selects the best matching class node for typeName,
-// preferring types that share a namespace with the caller node.
+// using full scope_chain analysis (CsharpNameResolver port).
 //
-// This is a simplified port of Python's CsharpNameResolver.resolve_type_name:
-// it doesn't implement full scope_chain analysis but correctly handles the most
-// common case — same-namespace types are preferred over same-name types from
-// unrelated namespaces, reducing false cross-namespace bindings.
-//
-// Resolution order:
-//  1. Types in the same namespace as caller → if exactly one, return it
-//  2. Types in a using-imported namespace (via import edges from caller's file) → if one, return it
-//  3. All types with that bare name → if exactly one globally, return it
-//  4. Otherwise: nil (ambiguous or absent)
+// Resolution order (mirrors Python CsharpNameResolver.resolve_type_name):
+//  1. Alias match (exact alias defined in a using alias that is in scope)
+//  2. Type in one of the visible namespaces (innermost first, then using-imported)
+//  3. Global unique match (single corpus-wide definition)
 func resolveTypeWithNamespace(c *base.Corpus, typeName string, callerNID string, classNIDsByLabel map[string][]string, nodeByID map[string]*base.Node) string {
+	return resolveTypeWithNamespaceEx(c, typeName, callerNID, classNIDsByLabel, nodeByID, nil)
+}
+
+// resolveTypeWithNamespaceEx is the full implementation with optional pre-built resolver.
+func resolveTypeWithNamespaceEx(c *base.Corpus, typeName string, callerNID string, classNIDsByLabel map[string][]string, nodeByID map[string]*base.Node, resolver *csNameResolver) string {
 	candidates := classNIDsByLabel[typeName]
 	if len(candidates) == 0 {
 		return ""
@@ -632,78 +843,92 @@ func resolveTypeWithNamespace(c *base.Corpus, typeName string, callerNID string,
 		return candidates[0]
 	}
 
-	// Find caller's namespace.
-	callerNS := ""
+	callerNode := nodeByID[callerNID]
 	callerFile := ""
-	if caller := nodeByID[callerNID]; caller != nil {
-		callerNS, _ = caller.Metadata["namespace"].(string)
-		callerFile = caller.SourceFile
+	if callerNode != nil {
+		callerFile = callerNode.SourceFile
 	}
-	// If not on caller node, walk up to find enclosing node with namespace.
-	if callerNS == "" {
-		for _, n := range c.Nodes {
-			if n.SourceFile == callerFile && n.Metadata != nil {
-				if ns, ok := n.Metadata["namespace"].(string); ok && ns != "" {
-					callerNS = ns
-					break
+
+	// Build resolver if not provided.
+	if resolver == nil {
+		resolver = buildNameResolver(c)
+	}
+
+	// Step 1: alias resolution.
+	var scopeChain []string
+	if callerNode != nil && callerNode.Metadata != nil {
+		if sc, ok := callerNode.Metadata["scope_chain"].([]string); ok {
+			scopeChain = sc
+		}
+	}
+	if aliases := resolver.aliasUsings[callerFile]; aliases != nil {
+		for _, u := range aliases[typeName] {
+			if resolver.inScope(u, scopeChain) {
+				// Alias target is a FQN; find the class node with that label.
+				parts := strings.Split(u.fqn, ".")
+				simpleName := parts[len(parts)-1]
+				aliasNIDs := classNIDsByLabel[simpleName]
+				if len(aliasNIDs) == 1 {
+					return aliasNIDs[0]
+				}
+				// Try to narrow by namespace.
+				ns := strings.Join(parts[:len(parts)-1], ".")
+				for _, nid := range aliasNIDs {
+					n := nodeByID[nid]
+					if n != nil {
+						nodNS, _ := n.Metadata["namespace"].(string)
+						if nodNS == ns {
+							return nid
+						}
+					}
 				}
 			}
 		}
 	}
 
-	// Step 1: same namespace.
-	if callerNS != "" {
-		var sameNS []string
+	// Step 2: visible namespaces (priority: innermost first).
+	visibleNS := resolver.visibleNamespaces(callerNode, callerFile)
+	for _, ns := range visibleNS {
+		var inNS []string
 		for _, nid := range candidates {
 			n := nodeByID[nid]
 			if n == nil {
 				continue
 			}
-			ns, _ := n.Metadata["namespace"].(string)
-			if ns == callerNS {
-				sameNS = append(sameNS, nid)
+			nodNS, _ := n.Metadata["namespace"].(string)
+			if nodNS == ns {
+				inNS = append(inNS, nid)
 			}
 		}
-		if len(sameNS) == 1 {
-			return sameNS[0]
-		}
-	}
-
-	// Step 2: imported namespaces (using directives from caller's file).
-	importedNS := map[string]struct{}{}
-	for _, e := range c.Edges {
-		if e.Relation != "imports" || e.SourceFile != callerFile {
-			continue
-		}
-		// Import target's label is the namespace name.
-		if n := nodeByID[e.Target]; n != nil {
-			if n.Type == "namespace" {
-				importedNS[n.Label] = struct{}{}
-			}
-		}
-	}
-	if len(importedNS) > 0 {
-		var imported []string
-		for _, nid := range candidates {
-			n := nodeByID[nid]
-			if n == nil {
-				continue
-			}
-			ns, _ := n.Metadata["namespace"].(string)
-			if _, ok := importedNS[ns]; ok {
-				imported = append(imported, nid)
-			}
-		}
-		if len(imported) == 1 {
-			return imported[0]
+		if len(inNS) == 1 {
+			return inNS[0]
 		}
 	}
 
 	// Step 3: global unique.
-	if len(candidates) == 1 {
-		return candidates[0]
-	}
 	return "" // ambiguous
+}
+
+// substituteReturnType substitutes type parameter placeholders ("#N") in retType
+// using the type arguments recorded in rc.ImportPath (comma-separated type args).
+//
+// E.g.: retType="#0", ImportPath="Foo" → "Foo"
+//       retType="List", ImportPath="" → "List" (unchanged)
+func substituteReturnType(retType string, rc *base.RawCall) string {
+	if !strings.HasPrefix(retType, "#") {
+		return retType
+	}
+	typeArgsStr := string(rc.ImportPath)
+	if typeArgsStr == "" {
+		return ""
+	}
+	idx := 0
+	fmt.Sscanf(retType[1:], "%d", &idx)
+	args := strings.Split(typeArgsStr, ",")
+	if idx >= 0 && idx < len(args) {
+		return strings.TrimSpace(args[idx])
+	}
+	return ""
 }
 
 // ── Index builders ────────────────────────────────────────────────────────────

@@ -13,6 +13,7 @@ func Language() base.Language {
 			{Name: "csharp_constructor_calls", Run: resolveConstructorCalls},
 			{Name: "csharp_extension_calls", Run: resolveExtensionCalls},
 			{Name: "csharp_chained_calls", Run: resolveChainedCallsCS},
+			{Name: "csharp_var_types", Run: resolveVarTypes},
 			{Name: "csharp_interface_dispatch", Run: resolveInterfaceDispatch},
 		},
 	}

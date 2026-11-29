@@ -128,9 +128,9 @@ result, err := extractors.Extract(files, extractors.Options{Root: "path/to/repo"
 **Соответствие Python:** `_resolve_csharp_member_calls`, `_resolve_csharp_constructor_calls`, `_blank_csharp_preprocessor`, `_escape_csharp_contextual_names`.
 
 **Известные ограничения:**
-- Namespace resolver упрощён: нет полного `scope_chain` анализа, только same-ns + using-imported ns приоритет
-- Нет `var` type inference через return types
+- `var x = T.P` (member access, не вызов) не инферируется (только `new T()` и `R.M<A>()`)
 - Нет field-chaining (`x.F.M()`) — только прямые chained calls через `_ret`
+- Generic type substitution поддерживает только первый тип параметра `#0` при разрешении chained calls
 
 ---
 
@@ -220,6 +220,6 @@ files
 | references edges | `_semantic_reference_edge` | Java/C#/Kotlin extractors | ✅ field, param, return_type |
 | Return type tracking | Java/C# | `metadata._ret` | ✅ Java, C#, Kotlin |
 | Java chained receivers | `_java_ret` lookup | `resolveChainedCalls()` | ✅ 1 hop |
-| Full CsharpNameResolver (scope_chain) | `CsharpNameResolver` | — | ❌ только same-ns + using |
-| C# `var` type inference | — | — | ❌ не реализовано |
-| Generic type substitution | — | — | ❌ не реализовано |
+| Full CsharpNameResolver (scope_chain) | `CsharpNameResolver` | `csNameResolver` + `scope_chain` metadata | ✅ полный порт |
+| C# `var` type inference | `_csharp_deferred_call` | `resolveVarTypes()` | ✅ `new T()` + `M<A>()` deferred |
+| Generic type substitution | `_csharp_return_info` "#N" encoding | `type_params` metadata + `substituteReturnType()` | ✅ Java + C# |

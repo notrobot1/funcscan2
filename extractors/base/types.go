@@ -117,16 +117,19 @@ type Node struct {
 
 // Edge is one graph edge.
 type Edge struct {
-	Source          string  `json:"source"`
-	Target          string  `json:"target"`
-	Relation        string  `json:"relation"`
-	Context         string  `json:"context,omitempty"`
-	Confidence      string  `json:"confidence"`
-	ConfidenceScore float64 `json:"confidence_score,omitempty"`
-	SourceFile      string  `json:"source_file"`
-	SourceLocation  string  `json:"source_location"`
-	Weight          float64 `json:"weight"`
-	Origin          string  `json:"_origin,omitempty"`
+	Source          string         `json:"source"`
+	Target          string         `json:"target"`
+	Relation        string         `json:"relation"`
+	Context         string         `json:"context,omitempty"`
+	Confidence      string         `json:"confidence"`
+	ConfidenceScore float64        `json:"confidence_score,omitempty"`
+	SourceFile      string         `json:"source_file"`
+	SourceLocation  string         `json:"source_location"`
+	Weight          float64        `json:"weight"`
+	Origin          string         `json:"_origin,omitempty"`
+	// Metadata carries per-edge facts such as scope information for C# using
+	// directives (scope_kind, scope_id, using_kind, target_fqn, alias).
+	Metadata map[string]any `json:"metadata,omitempty"`
 
 	// TargetFile names the file an import edge resolved to, when the extractor
 	// knows it. It steers the id passes and never leaves the pipeline.

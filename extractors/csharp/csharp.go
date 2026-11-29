@@ -52,7 +52,9 @@ type csharpExtractor struct {
 	stem    string
 
 	fileNID   string
-	nsScope   string // current namespace (dotted)
+	nsScope    string   // current namespace (dotted)
+	nsNIDStack []string // namespace NID chain, outermost first (for scope_chain)
+	nsNameStack []string // namespace name parts for building dotted fqn
 
 	nodes   []*base.Node
 	edges   []*base.Edge
@@ -201,20 +203,30 @@ func (x *csharpExtractor) addNodeWithMeta(nid, label string, ln, arity int, vari
 		SourceFile:     x.strPath,
 		SourceLocation: fmt.Sprintf("L%d", ln),
 	}
-	if arity >= 0 || kind != "" {
-		meta := map[string]any{}
-		if arity >= 0 {
-			meta["arity"] = arity
-			if variadic {
-				meta["variadic"] = true
-				meta["min_arity"] = arity - 1
-			} else {
-				meta["min_arity"] = arity
-			}
+	// Always build metadata when we have namespace context or other facts.
+	meta := map[string]any{}
+	if arity >= 0 {
+		meta["arity"] = arity
+		if variadic {
+			meta["variadic"] = true
+			meta["min_arity"] = arity - 1
+		} else {
+			meta["min_arity"] = arity
 		}
-		if kind != "" {
-			meta["kind"] = kind
-		}
+	}
+	if kind != "" {
+		meta["kind"] = kind
+	}
+	// Stamp namespace and scope_chain for CsharpNameResolver.
+	if len(x.nsNameStack) > 0 {
+		meta["namespace"] = strings.Join(x.nsNameStack, ".")
+	}
+	if len(x.nsNIDStack) > 0 {
+		chain := make([]string, len(x.nsNIDStack))
+		copy(chain, x.nsNIDStack)
+		meta["scope_chain"] = chain
+	}
+	if len(meta) > 0 {
 		n.Metadata = meta
 	}
 	x.nodes = append(x.nodes, n)
@@ -279,7 +291,41 @@ func (x *csharpExtractor) walkUsing(node *sitter.Node) {
 	}
 
 	tgtID := base.MakeID(raw)
-	x.addEdge(x.fileNID, tgtID, "imports", "import", line(node))
+	// Stamp scope metadata on the import edge for CsharpNameResolver.
+	scopeKind := "file"
+	var scopeID string
+	if len(x.nsNIDStack) > 0 {
+		scopeKind = "namespace"
+		scopeID = x.nsNIDStack[len(x.nsNIDStack)-1]
+	}
+	usingKind := "namespace"
+	if isAlias {
+		usingKind = "alias"
+	}
+	edgeMeta := map[string]any{
+		"target_fqn": raw,
+		"using_kind": usingKind,
+		"scope_kind": scopeKind,
+	}
+	if scopeID != "" {
+		edgeMeta["scope_id"] = scopeID
+	}
+	if isAlias && aliasName != "" {
+		edgeMeta["alias"] = aliasName
+	}
+	e := &base.Edge{
+		Source:         x.fileNID,
+		Target:         tgtID,
+		Relation:       "imports",
+		Context:        "import",
+		Confidence:     "EXTRACTED",
+		SourceFile:     x.strPath,
+		SourceLocation: fmt.Sprintf("L%d", line(node)),
+		Weight:         1.0,
+		Metadata:       edgeMeta,
+	}
+	x.edges = append(x.edges, e)
+
 	if isAlias && aliasName != "" {
 		x.usingAliases[aliasName] = raw
 	} else {
@@ -303,13 +349,32 @@ func (x *csharpExtractor) walkNamespace(node *sitter.Node, parentNID string) {
 	x.addNode(nid, nsName, line(node))
 	x.addEdge(parentNID, nid, "contains", "", line(node))
 
+	// Push namespace onto stacks for scope_chain tracking.
+	// A dotted namespace like "MyApp.Services" is pushed as one entry.
+	parts := strings.Split(nsName, ".")
+	prevLen := len(x.nsNameStack)
+	for _, part := range parts {
+		if part != "" {
+			x.nsNameStack = append(x.nsNameStack, part)
+			x.nsNIDStack = append(x.nsNIDStack, base.MakeID(strings.Join(x.nsNameStack, ".")))
+		}
+	}
+	defer func() {
+		x.nsNameStack = x.nsNameStack[:prevLen]
+		x.nsNIDStack = x.nsNIDStack[:prevLen]
+		if prevLen == 0 {
+			x.nsScope = ""
+		}
+	}()
+	x.nsScope = strings.Join(x.nsNameStack, ".")
+
 	// Walk namespace body.
 	body := node.ChildByFieldName("body")
 	if body == nil {
 		// file-scoped namespace has no body node; walk siblings.
 		for _, c := range children(node) {
 			if csharpClassTypes.has(c.Kind()) {
-				x.walkTypeDecl(c, nid, nsName)
+				x.walkTypeDecl(c, nid, x.nsScope)
 			} else if c.Kind() == "namespace_declaration" || c.Kind() == "file_scoped_namespace_declaration" {
 				x.walkNamespace(c, nid)
 			}
@@ -318,12 +383,11 @@ func (x *csharpExtractor) walkNamespace(node *sitter.Node, parentNID string) {
 	}
 	for _, c := range children(body) {
 		if csharpClassTypes.has(c.Kind()) {
-			x.walkTypeDecl(c, nid, nsName)
+			x.walkTypeDecl(c, nid, x.nsScope)
 		} else if c.Kind() == "namespace_declaration" {
 			x.walkNamespace(c, nid)
 		}
 	}
-	x.nsScope = nsName
 }
 
 // ── Type declarations ─────────────────────────────────────────────────────────
@@ -527,17 +591,31 @@ func (x *csharpExtractor) walkMethod(node *sitter.Node, classNID, className stri
 		nid = base.MakeID(x.stem, className, methodName, fmt.Sprintf("%d", paramCount))
 	}
 
+	// Collect generic type parameters for substitution.
+	typeParams := x.collectTypeParams(node)
+
 	// Extract return type (C# uses "returns" field, not "type").
+	// Encode type parameter positions as "#N" for substitution.
 	retType := ""
-	if nodeKind == "" { // only regular methods have a meaningful return type
+	if nodeKind == "" {
 		retNode := node.ChildByFieldName("returns")
 		if retNode != nil {
-			retType = x.simpleTypeName(retNode)
+			raw := x.simpleTypeName(retNode)
+			if raw != "" {
+				// Check if return type is a type parameter.
+				for i, tp := range typeParams {
+					if raw == tp {
+						raw = fmt.Sprintf("#%d", i)
+						break
+					}
+				}
+				retType = raw
+			}
 		}
 	}
 
 	x.addNodeWithMeta(nid, methodName, line(node), paramCount, isVariadic, nodeKind)
-	// Store return type for chained receiver resolution.
+	// Store return type and type params for generic/chained resolution.
 	if retType != "" && !csharpBuiltins.has(retType) {
 		for _, n := range x.nodes {
 			if n.ID == nid {
@@ -545,6 +623,10 @@ func (x *csharpExtractor) walkMethod(node *sitter.Node, classNID, className stri
 					n.Metadata = map[string]any{}
 				}
 				n.Metadata["_ret"] = retType
+				if len(typeParams) > 0 {
+					n.Metadata["type_params"] = typeParams
+					n.Metadata["type_param_count"] = len(typeParams)
+				}
 				break
 			}
 		}
@@ -648,20 +730,104 @@ func (x *csharpExtractor) collectLocalTypes(node *sitter.Node, typeTable base.Ty
 	// variable_declaration: type declarator+
 	typeNode := node.ChildByFieldName("type")
 	typeName := ""
+	isVar := false
 	if typeNode != nil {
-		typeName = x.simpleTypeName(typeNode)
-		if typeName == "var" {
-			typeName = "" // unknown type
+		if typeNode.Kind() == "implicit_type" || x.text(typeNode) == "var" {
+			isVar = true
+		} else {
+			typeName = x.simpleTypeName(typeNode)
 		}
 	}
+
 	for _, c := range namedChildren(node) {
-		if c.Kind() == "variable_declarator" {
-			nameNode := c.ChildByFieldName("name")
-			if nameNode != nil {
-				typeTable.SetDefault(x.text(nameNode), typeName)
+		if c.Kind() != "variable_declarator" {
+			continue
+		}
+		nameNode := c.ChildByFieldName("name")
+		if nameNode == nil {
+			continue
+		}
+		varName := x.text(nameNode)
+		if !isVar {
+			typeTable.SetDefault(varName, typeName)
+			continue
+		}
+		// var type inference: try to determine type from initializer.
+		initNode := c.ChildByFieldName("value")
+		if initNode == nil {
+			typeTable.SetDefault(varName, "")
+			continue
+		}
+		switch initNode.Kind() {
+		case "object_creation_expression":
+			// var x = new Foo(...) → x is Foo
+			typeNodeInner := initNode.ChildByFieldName("type")
+			if typeNodeInner != nil {
+				inferred := x.simpleTypeName(typeNodeInner)
+				if inferred != "" && !csharpBuiltins.has(inferred) {
+					typeTable.SetDefault(varName, inferred)
+					continue
+				}
+			}
+		case "invocation_expression":
+			// var x = R.M<A>(...) → defer to resolver via RawCall marker
+			// Record the variable name and the invocation for later typing.
+			// We encode: Callee="__var_typed__", Receiver=varName, MemberReceiver=callee text
+			funcNode := initNode.ChildByFieldName("function")
+			if funcNode != nil {
+				callee, recvText, typeArgs := x.extractCallParts(funcNode)
+				if callee != "" {
+					x.rawCalls = append(x.rawCalls, &base.RawCall{
+						CallerNID:      "__var__:" + varName,
+						Callee:         "__var_typed__",
+						Language:       "csharp",
+						MemberReceiver: base.OptString(callee),
+						ReceiverType:   base.OptString(recvText),
+						FieldOwner:     base.OptString(typeArgs),
+						SourceFile:     x.strPath,
+						SourceLocation: fmt.Sprintf("L%d", line(node)),
+					})
+				}
+			}
+		}
+		typeTable.SetDefault(varName, "")
+	}
+}
+
+// extractCallParts extracts (callee, receiver, typeArgs) from a function node.
+func (x *csharpExtractor) extractCallParts(funcNode *sitter.Node) (callee, receiver, typeArgs string) {
+	switch funcNode.Kind() {
+	case "identifier":
+		callee = x.text(funcNode)
+	case "member_access_expression":
+		nameNode := funcNode.ChildByFieldName("name")
+		exprNode := funcNode.ChildByFieldName("expression")
+		if nameNode != nil {
+			callee = x.text(nameNode)
+		}
+		if exprNode != nil {
+			receiver = x.text(exprNode)
+		}
+	case "generic_name":
+		nameNode := funcNode.ChildByFieldName("identifier")
+		if nameNode != nil {
+			callee = x.text(nameNode)
+		}
+		// Extract type arguments.
+		for _, c := range children(funcNode) {
+			if c.Kind() == "type_argument_list" {
+				var args []string
+				for _, arg := range namedChildren(c) {
+					if name := x.simpleTypeName(arg); name != "" {
+						args = append(args, name)
+					}
+				}
+				typeArgs = strings.Join(args, ",")
+				break
 			}
 		}
 	}
+	return
 }
 
 func (x *csharpExtractor) recordCall(node *sitter.Node, callerNID, selfType string, typeTable base.TypeTable) {
@@ -675,28 +841,39 @@ func (x *csharpExtractor) recordCall(node *sitter.Node, callerNID, selfType stri
 	callee := ""
 	receiverText := ""
 	isMember := false
+	var typeArgList []string // explicit type arguments, e.g. M<Foo, Bar>()
 
 	switch funcNode.Kind() {
 	case "identifier":
 		callee = x.text(funcNode)
 	case "member_access_expression":
-		// expr.Name
+		// expr.Name  or  expr.Name<T>
 		exprNode := funcNode.ChildByFieldName("expression")
 		nameNode := funcNode.ChildByFieldName("name")
 		if nameNode == nil {
 			return
 		}
-		callee = x.text(nameNode)
+		if nameNode.Kind() == "generic_name" {
+			// expr.Method<T>()
+			idNode := nameNode.ChildByFieldName("identifier")
+			if idNode != nil {
+				callee = x.text(idNode)
+			}
+			typeArgList = x.extractTypeArgs(nameNode)
+		} else {
+			callee = x.text(nameNode)
+		}
 		if exprNode != nil {
 			receiverText = x.simpleReceiverName(exprNode)
 		}
 		isMember = true
 	case "generic_name":
-		// Method<T>()
+		// Method<T>() (unqualified generic call)
 		nameNode := funcNode.ChildByFieldName("identifier")
 		if nameNode != nil {
 			callee = x.text(nameNode)
 		}
+		typeArgList = x.extractTypeArgs(funcNode)
 	default:
 		return
 	}
@@ -738,7 +915,29 @@ func (x *csharpExtractor) recordCall(node *sitter.Node, callerNID, selfType stri
 		rc.ReceiverType = base.OptString(receiverType)
 		rc.ReceiverBound = receiverBound
 	}
+	// Store type arguments for generic type substitution.
+	if len(typeArgList) > 0 {
+		rc.ImportPath = base.OptString(strings.Join(typeArgList, ","))
+	}
 	x.rawCalls = append(x.rawCalls, rc)
+}
+
+// extractTypeArgs extracts type argument names from a generic_name node.
+// E.g., `Method<Foo, Bar>` → ["Foo", "Bar"]
+func (x *csharpExtractor) extractTypeArgs(node *sitter.Node) []string {
+	var args []string
+	for _, c := range children(node) {
+		if c.Kind() != "type_argument_list" {
+			continue
+		}
+		for _, arg := range namedChildren(c) {
+			if name := x.simpleTypeName(arg); name != "" {
+				args = append(args, name)
+			}
+		}
+		break
+	}
+	return args
 }
 
 func (x *csharpExtractor) recordNewCall(node *sitter.Node, callerNID string) {
@@ -801,6 +1000,37 @@ func (x *csharpExtractor) isExtensionMethod(params *sitter.Node) string {
 		break // Only check first parameter.
 	}
 	return ""
+}
+
+// collectTypeParams extracts generic type parameter names from a method/type declaration.
+// E.g., `void Foo<T, U>()` → ["T", "U"]
+func (x *csharpExtractor) collectTypeParams(node *sitter.Node) []string {
+	var params []string
+	for _, c := range children(node) {
+		if c.Kind() != "type_parameter_list" {
+			continue
+		}
+		for _, tp := range namedChildren(c) {
+			if tp.Kind() == "type_parameter" {
+				nameNode := tp.ChildByFieldName("name")
+				if nameNode == nil {
+					for _, pc := range namedChildren(tp) {
+						if pc.Kind() == "identifier" {
+							nameNode = pc
+							break
+						}
+					}
+				}
+				if nameNode != nil {
+					if name := x.text(nameNode); name != "" {
+						params = append(params, name)
+					}
+				}
+			}
+		}
+		break
+	}
+	return params
 }
 
 // ── Type name helpers ─────────────────────────────────────────────────────────
