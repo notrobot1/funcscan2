@@ -64,8 +64,10 @@ func main() {
 		if err := enc.Encode(result); err != nil {
 			log.Fatal(err)
 		}
-		return
+		//return
 	}
+	//fmt.Println(result)
+	//return
 
 	fmt.Printf("files: %d, nodes: %d, edges: %d\n", len(files), len(result.Nodes), len(result.Edges))
 	byRelation := map[string]int{}
@@ -77,9 +79,14 @@ func main() {
 	}
 
 	g := graph.FromExtract(result.Nodes, result.Edges)
+
 	communities := cluster.Cluster(g, cluster.Options{})
+
 	// Hub names; set naming.Options.LLM to have a model name the communities.
 	labels, _ := naming.Communities(context.Background(), g, communities, naming.Options{})
+
+	fmt.Println("labels")
+	fmt.Println(labels)
 	fmt.Printf("\ncommunities: %d (modularity %.3f)\n", len(communities), cluster.Modularity(g, communities))
 	for cid := 0; cid < len(communities) && cid < 10; cid++ {
 		fmt.Printf("  %3d  %-32s %4d nodes, cohesion %.2f\n",
