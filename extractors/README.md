@@ -230,6 +230,90 @@ files
 
 ---
 
+## MCP-сервер
+
+Пакет `mcp/` и точка входа `cmd/mcp/` реализуют MCP-сервер (Streamable HTTP, spec 2025-03-26), который позволяет агентам (Claude Desktop, claude.ai, VS Code) запрашивать граф через стандартный протокол.
+
+### Запуск
+
+```bash
+# Собрать бинарь
+go build -o funcscan2mcp ./cmd/mcp
+
+# Запустить
+funcscan2mcp --graph graph.json --port 8765
+
+# Или без сборки
+go run ./cmd/mcp --graph graph.json
+```
+
+### Подключение к агенту
+
+```json
+// claude_desktop_config.json
+{
+  "mcpServers": {
+    "funcscan2": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+### Флаги
+
+| Флаг | По умолчанию | Описание |
+|------|-------------|----------|
+| `--graph` | `graph.json` | Путь к graph.json (выход funcscan2) |
+| `--host` | `127.0.0.1` | Адрес для прослушивания |
+| `--port` | `8765` | Порт |
+| `--path` | `/mcp` | HTTP-путь MCP endpoint |
+
+### Инструменты (MCP tools)
+
+| Tool | Описание |
+|------|----------|
+| `query_graph` | Keyword search + BFS/DFS обход, возвращает узлы и рёбра в текстовом виде |
+| `affected` | Reverse BFS: кто вызывает / импортирует / зависит от узла |
+| `get_node` | Полные данные узла по label или id |
+| `get_neighbors` | Все прямые соседи с типами рёбер |
+| `shortest_path` | BFS-путь между двумя узлами (directed/undirected) |
+| `god_nodes` | Топ N узлов по количеству связей — ключевые абстракции |
+| `graph_stats` | Количество узлов/рёбер, breakdown по confidence |
+
+### Использование как библиотека
+
+```go
+import "github.com/notrobot1/funcscan2/mcp"
+
+g, err := mcp.LoadGraph("graph.json")
+h := mcp.NewMCPHandler(g)
+http.Handle("/mcp", h)
+```
+
+### Формат graph.json
+
+Сервер читает JSON-файл, который создаёт `extractors.Extract()`:
+
+```go
+type Result struct {
+    Nodes []*base.Node `json:"nodes"`
+    Edges []*base.Edge `json:"edges"`
+}
+```
+
+Граф можно сохранить так:
+
+```go
+files, _ := extractors.CollectFiles("path/to/repo")
+result, _ := extractors.Extract(files, extractors.Options{Root: "path/to/repo"})
+data, _ := json.Marshal(result)
+os.WriteFile("graph.json", data, 0644)
+```
+
+---
+
 ## Добавление нового языка
 
 1. Создать подпакет `extractors/<lang>/`
