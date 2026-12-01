@@ -31,6 +31,11 @@ type Language struct {
 	// call edges, so a Go or Java caller can resolve to a SQL routine by
 	// bare name just as it would to a same-language function.
 	CrossLanguage bool
+	// CrossLanguageCaller marks a documentation language (Markdown, …) whose
+	// raw calls may target code in any language family. The family filter is
+	// bypassed on the caller side so a Markdown mention of `Widget` resolves
+	// to whichever unique code node carries that name, regardless of language.
+	CrossLanguageCaller bool
 
 	// Extract reads one file.
 	Extract func(path string) (*FileResult, error)

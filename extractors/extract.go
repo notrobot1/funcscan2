@@ -29,6 +29,7 @@ import (
 	golang "github.com/notrobot1/funcscan2/extractors/go"
 	"github.com/notrobot1/funcscan2/extractors/java"
 	"github.com/notrobot1/funcscan2/extractors/kotlin"
+	"github.com/notrobot1/funcscan2/extractors/markdown"
 	"github.com/notrobot1/funcscan2/extractors/php"
 	"github.com/notrobot1/funcscan2/extractors/python"
 	"github.com/notrobot1/funcscan2/extractors/sql"
@@ -90,6 +91,7 @@ func init() {
 	Register(python.Language())
 	Register(php.Language())
 	Register(sql.Language())
+	Register(markdown.Language())
 	Register(clang.Language())
 	Register(cpp.Language())
 }
