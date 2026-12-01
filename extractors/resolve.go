@@ -253,10 +253,18 @@ func (p *pipeline) resolveCalls() {
 		}
 		// A call never binds to a definition of another language family.
 		// Candidates of unknown family (stubs, non-code nodes) are kept.
+		// CrossLanguage languages (SQL, …) are always kept: their declarations
+		// are callable from any code language.
 		if lang != nil {
 			var sameFamily []string
 			for _, candidate := range candidates {
-				if family := c.Family(nodeFile[candidate]); family == "" || family == lang.FamilyName() {
+				family := c.Family(nodeFile[candidate])
+				if family == "" || family == lang.FamilyName() {
+					sameFamily = append(sameFamily, candidate)
+					continue
+				}
+				// Keep cross-language nodes (SQL routines, etc.).
+				if candidateLang := c.LanguageOf(nodeFile[candidate]); candidateLang != nil && candidateLang.CrossLanguage {
 					sameFamily = append(sameFamily, candidate)
 				}
 			}

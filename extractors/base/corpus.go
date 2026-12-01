@@ -25,6 +25,12 @@ type Language struct {
 	// scope: a call into another file counts only when the caller's file
 	// imports the callee or its file.
 	RequireImportEvidence bool
+	// CrossLanguage marks a data-layer language (SQL, GraphQL, …) whose
+	// declarations are callable from any code language. Nodes from such a
+	// language pass the family filter that normally prevents cross-language
+	// call edges, so a Go or Java caller can resolve to a SQL routine by
+	// bare name just as it would to a same-language function.
+	CrossLanguage bool
 
 	// Extract reads one file.
 	Extract func(path string) (*FileResult, error)

@@ -31,6 +31,7 @@ import (
 	"github.com/notrobot1/funcscan2/extractors/kotlin"
 	"github.com/notrobot1/funcscan2/extractors/php"
 	"github.com/notrobot1/funcscan2/extractors/python"
+	"github.com/notrobot1/funcscan2/extractors/sql"
 )
 
 // The graph types live in extractors/base so that language packages can use
@@ -88,6 +89,7 @@ func init() {
 	Register(kotlin.Language())
 	Register(python.Language())
 	Register(php.Language())
+	Register(sql.Language())
 	Register(clang.Language())
 	Register(cpp.Language())
 }

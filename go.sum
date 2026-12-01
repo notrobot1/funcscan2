@@ -1,3 +1,5 @@
+github.com/DerekStride/tree-sitter-sql v0.3.13 h1:li4/i8uMRPern6ixWFJi16N6OGVD1NeLu8Kd0npMksA=
+github.com/DerekStride/tree-sitter-sql v0.3.13/go.mod h1:tKhfNbTiFmw3xaK1QSZjCPlOXhPkcf168z/FOpsBDCQ=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/mattn/go-pointer v0.0.1 h1:n+XhsuGeVO6MEAp7xyEukFINEa+Quek5psIR/ylA6o0=
