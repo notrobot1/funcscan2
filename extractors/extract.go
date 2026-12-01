@@ -29,6 +29,7 @@ import (
 	golang "github.com/notrobot1/funcscan2/extractors/go"
 	"github.com/notrobot1/funcscan2/extractors/java"
 	"github.com/notrobot1/funcscan2/extractors/kotlin"
+	"github.com/notrobot1/funcscan2/extractors/python"
 )
 
 // The graph types live in extractors/base so that language packages can use
@@ -84,6 +85,7 @@ func init() {
 	Register(java.Language())
 	Register(csharp.Language())
 	Register(kotlin.Language())
+	Register(python.Language())
 	Register(clang.Language())
 	Register(cpp.Language())
 }
