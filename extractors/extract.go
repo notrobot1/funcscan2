@@ -29,6 +29,7 @@ import (
 	golang "github.com/notrobot1/funcscan2/extractors/go"
 	"github.com/notrobot1/funcscan2/extractors/java"
 	"github.com/notrobot1/funcscan2/extractors/kotlin"
+	"github.com/notrobot1/funcscan2/extractors/php"
 	"github.com/notrobot1/funcscan2/extractors/python"
 )
 
@@ -86,6 +87,7 @@ func init() {
 	Register(csharp.Language())
 	Register(kotlin.Language())
 	Register(python.Language())
+	Register(php.Language())
 	Register(clang.Language())
 	Register(cpp.Language())
 }
