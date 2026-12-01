@@ -105,7 +105,15 @@ func (p *pipeline) rewireUniqueStubs() {
 			if len(functions) == 1 && !supertypeStubs[stub.ID] {
 				families := stubFamilies[stub.ID]
 				family := c.Family(functions[0].SourceFile)
-				if len(families) == 0 || family == "" || families[family] {
+				// A CrossLanguage function (SQL routine, …) is reachable from
+				// any language, so the stub-family check is skipped for it.
+				crossLang := func() bool {
+					if lang := c.LanguageOf(functions[0].SourceFile); lang != nil {
+						return lang.CrossLanguage
+					}
+					return false
+				}()
+				if len(families) == 0 || family == "" || families[family] || crossLang {
 					candidates = functions
 				}
 			}
@@ -123,7 +131,13 @@ func (p *pipeline) rewireUniqueStubs() {
 		fileOf[n.ID] = n.SourceFile
 	}
 	crossFamily := func(e *base.Edge, candidate string) bool {
-		edgeFamily, candidateFamily := c.Family(e.SourceFile), c.Family(fileOf[candidate])
+		candidateFile := fileOf[candidate]
+		// CrossLanguage nodes (SQL routines, …) are reachable from any language:
+		// never block the edge rewire for them.
+		if lang := c.LanguageOf(candidateFile); lang != nil && lang.CrossLanguage {
+			return false
+		}
+		edgeFamily, candidateFamily := c.Family(e.SourceFile), c.Family(candidateFile)
 		return edgeFamily != "" && candidateFamily != "" && edgeFamily != candidateFamily
 	}
 	for _, e := range c.Edges {
